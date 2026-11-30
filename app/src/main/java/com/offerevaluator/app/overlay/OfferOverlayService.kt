@@ -1,1 +1,590 @@
+package com.offerevaluator.app.overlay
 
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.view.Gravity
+import android.view.WindowManager
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.offerevaluator.app.MainActivity
+import com.offerevaluator.app.evaluator.EvaluationStatus
+import com.offerevaluator.app.evaluator.OfferDeduplicator
+import com.offerevaluator.app.evaluator.OfferEvaluator
+import com.offerevaluator.app.evaluator.OfferResult
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
+
+class OfferOverlayService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.offerevaluator.app.action.START"
+        const val ACTION_STOP = "com.offerevaluator.app.action.STOP"
+        const val EXTRA_RESULT_CODE = "extra_result_code"
+        const val EXTRA_RESULT_DATA = "extra_result_data"
+
+        private const val NOTIFICATION_CHANNEL_ID = "offer_evaluator_channel"
+        private const val NOTIFICATION_ID = 1001
+        private const val SCAN_INTERVAL_MS = 1800L
+    }
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var layoutParams: WindowManager.LayoutParams
+    private var overlayView: ComposeView? = null
+    private var lifecycleOwner: OverlayLifecycleOwner? = null
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val offerEvaluator = OfferEvaluator()
+    private val deduplicator = OfferDeduplicator()
+    private val isProcessingFrame = AtomicBoolean(false)
+
+    private var currentResult by mutableStateOf<OfferResult?>(null)
+    private var autoScanEnabled by mutableStateOf(true)
+    private var isBannerVisible by mutableStateOf(true)
+
+    private val scanRunnable = object : Runnable {
+        override fun run() {
+            if (autoScanEnabled) {
+                captureAndAnalyzeLatestFrame()
+            }
+            handler.postDelayed(this, SCAN_INTERVAL_MS)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+            ?: Activity.RESULT_CANCELED
+        val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+        }
+
+        if (resultCode != Activity.RESULT_OK || resultData == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        setupOverlayWindow()
+        setupMediaProjection(resultCode, resultData)
+
+        handler.removeCallbacks(scanRunnable)
+        handler.postDelayed(scanRunnable, 800L)
+
+        return START_NOT_STICKY
+    }
+
+    private fun setupOverlayWindow() {
+        if (overlayView != null) return
+
+        val owner = OverlayLifecycleOwner().also {
+            it.performRestore()
+            it.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+            it.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            it.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        }
+        lifecycleOwner = owner
+
+        layoutParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = 120
+        }
+
+        val composeView = ComposeView(this).apply {
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
+            setContent {
+                MaterialTheme {
+                    OverlayBannerCard(
+                        result = currentResult,
+                        isBannerVisible = isBannerVisible,
+                        autoScanEnabled = autoScanEnabled,
+                        onToggleAutoScan = { autoScanEnabled = !autoScanEnabled },
+                        onManualScan = {
+                            deduplicator.reset()
+                            captureAndAnalyzeLatestFrame(forceManual = true)
+                        },
+                        onHideBanner = { isBannerVisible = false },
+                        onShowBanner = { isBannerVisible = true },
+                        onStopService = { stopSelf() },
+                        onDrag = { dx, dy ->
+                            layoutParams.x += dx.roundToInt()
+                            layoutParams.y += dy.roundToInt()
+                            windowManager.updateViewLayout(this, layoutParams)
+                        }
+                    )
+                }
+            }
+        }
+
+        overlayView = composeView
+        windowManager.addView(composeView, layoutParams)
+    }
+
+    private fun setupMediaProjection(resultCode: Int, data: Intent) {
+        tearDownProjection()
+
+        val projectionManager =
+            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = projectionManager.getMediaProjection(resultCode, data)
+        projection.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                handler.post { stopSelf() }
+            }
+        }, handler)
+        mediaProjection = projection
+
+        val metrics = resources.displayMetrics
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+        val densityDpi = resources.configuration.densityDpi
+
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        imageReader = reader
+
+        virtualDisplay = projection.createVirtualDisplay(
+            "OfferEvaluatorDisplay",
+            width,
+            height,
+            densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            handler
+        )
+    }
+
+    private fun captureAndAnalyzeLatestFrame(forceManual: Boolean = false) {
+        val reader = imageReader ?: return
+        if (!isProcessingFrame.compareAndSet(false, true)) return
+
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (_: Exception) {
+            isProcessingFrame.set(false)
+            return
+        }
+
+        if (image == null) {
+            isProcessingFrame.set(false)
+            return
+        }
+
+        val bitmap = try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val rowPadding = rowStride - pixelStride * image.width
+
+            val rawBitmap = Bitmap.createBitmap(
+                image.width + rowPadding / pixelStride,
+                image.height,
+                Bitmap.Config.ARGB_8888
+            )
+            rawBitmap.copyPixelsFromBuffer(buffer)
+
+            if (rowPadding == 0) {
+                rawBitmap
+            } else {
+                Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height).also {
+                    rawBitmap.recycle()
+                }
+            }
+        } catch (_: Exception) {
+            image.close()
+            isProcessingFrame.set(false)
+            return
+        } finally {
+            image.close()
+        }
+
+        val inputImage = InputImage.fromBitmap(bitmap, 0)
+        textRecognizer.process(inputImage)
+            .addOnSuccessListener { visionText ->
+                val evaluated = offerEvaluator.evaluate(visionText.text)
+                val isValidOffer = evaluated.status != EvaluationStatus.UNABLE_TO_EVALUATE
+
+                // During background auto-scan, only show banner when an offer is detected
+                // or when manually triggered by the user.
+                if (isValidOffer) {
+                    if (deduplicator.shouldEmit(evaluated) || forceManual) {
+                        currentResult = evaluated
+                        isBannerVisible = true
+                    }
+                } else if (forceManual) {
+                    currentResult = evaluated
+                    isBannerVisible = true
+                }
+            }
+            .addOnFailureListener { e ->
+                if (forceManual) {
+                    currentResult = OfferResult(
+                        app = com.offerevaluator.app.evaluator.RideshareApp.UNKNOWN,
+                        payout = null,
+                        totalMiles = null,
+                        totalMinutes = null,
+                        dollarsPerMile = null,
+                        dollarsPerHour = null,
+                        isWorthIt = false,
+                        status = EvaluationStatus.UNABLE_TO_EVALUATE,
+                        errorMessage = "ML Kit OCR failed: ${e.localizedMessage}"
+                    )
+                    isBannerVisible = true
+                }
+            }
+            .addOnCompleteListener {
+                bitmap.recycle()
+                isProcessingFrame.set(false)
+            }
+    }
+
+    private fun tearDownProjection() {
+        virtualDisplay?.release()
+        virtualDisplay = null
+        imageReader?.close()
+        imageReader = null
+        mediaProjection?.stop()
+        mediaProjection = null
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(scanRunnable)
+        tearDownProjection()
+        textRecognizer.close()
+
+        overlayView?.let { view ->
+            windowManager.removeView(view)
+        }
+        overlayView = null
+
+        lifecycleOwner?.let { owner ->
+            owner.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+            owner.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+            owner.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        }
+        lifecycleOwner = null
+
+        super.onDestroy()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                "Offer Evaluator Overlay",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, OfferOverlayService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setContentTitle("Offer Evaluator Active")
+            .setContentText("Monitoring screen for DoorDash & Uber Black offers")
+            .setSmallIcon(android.R.drawable.ic_menu_search)
+            .setContentIntent(openAppIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    private class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
+        private val lifecycleRegistry = LifecycleRegistry(this)
+        private val savedStateController = SavedStateRegistryController.create(this)
+
+        override val lifecycle: Lifecycle
+            get() = lifecycleRegistry
+
+        override val savedStateRegistry: SavedStateRegistry
+            get() = savedStateController.savedStateRegistry
+
+        fun performRestore() {
+            savedStateController.performRestore(null)
+        }
+
+        fun handleLifecycleEvent(event: Lifecycle.Event) {
+            lifecycleRegistry.handleLifecycleEvent(event)
+        }
+    }
+}
+
+@Composable
+private fun OverlayBannerCard(
+    result: OfferResult?,
+    isBannerVisible: Boolean,
+    autoScanEnabled: Boolean,
+    onToggleAutoScan: () -> Unit,
+    onManualScan: () -> Unit,
+    onHideBanner: () -> Unit,
+    onShowBanner: () -> Unit,
+    onStopService: () -> Unit,
+    onDrag: (Float, Float) -> Unit
+) {
+    val dragModifier = Modifier.pointerInput(Unit) {
+        detectDragGestures { change, dragAmount ->
+            change.consume()
+            onDrag(dragAmount.x, dragAmount.y)
+        }
+    }
+
+    if (!isBannerVisible) {
+        Surface(
+            modifier = dragModifier,
+            shape = RoundedCornerShape(24.dp),
+            color = Color(0xDD1F2937),
+            shadowElevation = 6.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Offer Eval", color = Color.White, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onShowBanner) {
+                    Text("Show", color = Color(0xFF93C5FD))
+                }
+            }
+        }
+        return
+    }
+
+    val bannerColor = when (result?.status) {
+        EvaluationStatus.WORTH_IT -> Color(0xEE1B5E20)         // GREEN BANNER
+        EvaluationStatus.NOT_WORTH_IT -> Color(0xEEB71C1C)     // RED BANNER
+        EvaluationStatus.UNABLE_TO_EVALUATE, null -> Color(0xEE424242) // GRAY BANNER
+    }
+
+    val bannerTitle = when (result?.status) {
+        EvaluationStatus.WORTH_IT -> "WORTH IT — ${result.app.displayName}"
+        EvaluationStatus.NOT_WORTH_IT -> "NOT WORTH IT — ${result.app.displayName}"
+        EvaluationStatus.UNABLE_TO_EVALUATE -> "UNABLE TO EVALUATE"
+        null -> "WAITING FOR OFFER"
+    }
+
+    Surface(
+        modifier = dragModifier
+            .widthIn(min = 300.dp, max = 360.dp)
+            .padding(horizontal = 8.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = bannerColor,
+        shadowElevation = 10.dp
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = bannerTitle,
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                TextButton(onClick = onHideBanner) {
+                    Text("Hide", color = Color.White)
+                }
+            }
+
+            if (result != null && result.status != EvaluationStatus.UNABLE_TO_EVALUATE) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    MetricItem("Payout", result.formattedPayout())
+                    MetricItem("Distance", result.formattedMiles())
+                    MetricItem("Time", result.formattedMinutes())
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    MetricItem("$/Mile", result.formattedDollarsPerMile())
+                    MetricItem("$/Hour", result.formattedDollarsPerHour())
+                }
+                if (result.failedThresholds.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0x44000000), RoundedCornerShape(8.dp))
+                            .padding(8.dp)
+                    ) {
+                        result.failedThresholds.forEach { reason ->
+                            Text(
+                                text = "• $reason",
+                                color = Color(0xFFFFCDD2),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            } else {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = result?.errorMessage
+                        ?: "Open DoorDash or Uber Black; offers are detected automatically.",
+                    color = Color(0xFFE0E0E0),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onManualScan,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF))
+                ) {
+                    Text("Scan Now", color = Color.White)
+                }
+                Button(
+                    onClick = onToggleAutoScan,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF))
+                ) {
+                    Text(if (autoScanEnabled) "Auto: ON" else "Auto: OFF", color = Color.White)
+                }
+                Button(
+                    onClick = onStopService,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0x55000000))
+                ) {
+                    Text("Exit", color = Color.White)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricItem(label: String, value: String) {
+    Column {
+        Text(
+            text = label,
+            color = Color(0xCCFFFFFF),
+            style = MaterialTheme.typography.labelSmall
+        )
+        Text(
+            text = value,
+            color = Color.White,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
