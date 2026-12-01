@@ -114,14 +114,15 @@ class OfferOverlayService : Service() {
     private var isProjectionActive by mutableStateOf(false)
     private var consecutiveNoOfferScans = 0
 
-    private val scanRunnable = object : Runnable {
-        override fun run() {
-            if (autoScanEnabled && isProjectionActive) {
-                captureAndAnalyzeLatestFrame()
-            }
-            handler.postDelayed(this, SCAN_INTERVAL_MS)
+private val scanRunnable = object : Runnable {
+    override fun run() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (autoScanEnabled && isProjectionActive && pm.isInteractive) {
+            captureAndAnalyzeLatestFrame()
         }
+        handler.postDelayed(this, SCAN_INTERVAL_MS)
     }
+}
 
     override fun onBind(intent: Intent?): IBinder? = null
 
