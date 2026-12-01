@@ -354,23 +354,37 @@ class OfferOverlayService : Service() {
         try {
             maskOverlayArea(bitmap)
 
-            val inputImage = InputImage.fromBitmap(bitmap, 0)
+val inputImage = InputImage.fromBitmap(bitmap, 0)
             textRecognizer.process(inputImage)
                 .addOnSuccessListener { visionText ->
                     val evaluated = offerEvaluator.evaluate(visionText.text)
                     val isValidOffer = evaluated.status != EvaluationStatus.UNABLE_TO_EVALUATE
+                    val appSwitched = currentResult?.app != null &&
+                        evaluated.app != RideshareApp.UNKNOWN &&
+                        currentResult?.app != evaluated.app
 
-                    if (isValidOffer) {
-                        if (deduplicator.shouldEmit(evaluated) || forceManual) {
+                    if (evaluated.app == RideshareApp.UNKNOWN) {
+                        if (forceManual) {
+                            currentResult = evaluated
+                            isBannerVisible = true
+                        } else {
+                            consecutiveUnknownScans++
+                            if (consecutiveUnknownScans >= 3 && currentResult != null) {
+                                currentResult = null
+                                deduplicator.reset()
+                            }
+                        }
+                    } else {
+                        consecutiveUnknownScans = 0
+                        if (isValidOffer) {
+                            if (deduplicator.shouldEmit(evaluated) || forceManual || appSwitched) {
+                                currentResult = evaluated
+                                isBannerVisible = true
+                            }
+                        } else if (forceManual || currentResult == null || appSwitched) {
                             currentResult = evaluated
                             isBannerVisible = true
                         }
-                    } else if (forceManual) {
-                        currentResult = evaluated
-                        isBannerVisible = true
-                    } else if (evaluated.app != RideshareApp.UNKNOWN && currentResult == null) {
-                        currentResult = evaluated
-                        isBannerVisible = true
                     }
                 }
                 .addOnFailureListener { e ->
