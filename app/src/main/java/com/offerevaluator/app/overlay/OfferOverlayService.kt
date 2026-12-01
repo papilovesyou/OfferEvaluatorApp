@@ -109,6 +109,7 @@ class OfferOverlayService : Service() {
     private var autoScanEnabled by mutableStateOf(true)
     private var isBannerVisible by mutableStateOf(true)
     private var isProjectionActive by mutableStateOf(false)
+    private var consecutiveUnknownScans = 0
 
     private val scanRunnable = object : Runnable {
         override fun run() {
