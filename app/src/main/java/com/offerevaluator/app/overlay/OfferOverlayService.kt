@@ -309,7 +309,7 @@ class OfferOverlayService : Service() {
         val inputImage = InputImage.fromBitmap(bitmap, 0)
         textRecognizer.process(inputImage)
             .addOnSuccessListener { visionText ->
-                val evaluated = offerEvaluator.evaluate(visionText.text)
+val evaluated = offerEvaluator.evaluate(visionText.text)
                 val isValidOffer = evaluated.status != EvaluationStatus.UNABLE_TO_EVALUATE
 
                 if (isValidOffer) {
@@ -318,6 +318,10 @@ class OfferOverlayService : Service() {
                         isBannerVisible = true
                     }
                 } else if (forceManual) {
+                    currentResult = evaluated
+                    isBannerVisible = true
+                } else if (evaluated.app != RideshareApp.UNKNOWN && currentResult == null) {
+                    // Show partial detection only if no valid offer is already displayed
                     currentResult = evaluated
                     isBannerVisible = true
                 }
