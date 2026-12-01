@@ -16,7 +16,6 @@ class OfferEvaluator {
         const val UBER_MIN_DOLLARS_PER_MILE = 2.50
         const val UBER_MIN_DOLLARS_PER_HOUR = 45.00
 
-        // Standard DoorDash & Uber indicators (case-insensitive)
         private val DOORDASH_INDICATORS = listOf(
             "Dash",
             "Dasher",
@@ -42,19 +41,27 @@ class OfferEvaluator {
         // Matches $X.XX, $X, $ 14.50, or $1,200.50
         private val DOLLAR_REGEX = Regex("""\$\s*(\d[\d,]*(?:\.\d{1,2})?)""")
 
+        // Fallback if ML Kit misreads DoorDash's bold "$" as "S" (e.g. S12.50)
+        private val OCR_S_DOLLAR_REGEX = Regex("""(?:^|\s)[S$]\s*(\d+(?:\.\d{2}))\b""")
+
+        // Fallback for DoorDash "12.50 Guaranteed" / "12.50 incl. tips" if $ was dropped
+        private val DOORDASH_CONTEXT_AMOUNT_REGEX = Regex(
+            """\b(\d+\.\d{2})\s*(?:guaranteed|incl|incI|total)""",
+            RegexOption.IGNORE_CASE
+        )
+
         // Matches X.X mi, X mi, X.X miles
         private val DISTANCE_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mi|miles?)\b""", RegexOption.IGNORE_CASE)
 
         // Matches X min, X mins, X minutes
         private val TIME_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mins?|minutes?)\b""", RegexOption.IGNORE_CASE)
 
-        // Only treat explicit add-ons or per-unit rates as supplemental (DO NOT exclude "incl. tips")
+        // Only treat explicit add-ons or per-unit rates as supplemental (never exclude "incl. tips")
         private val SUPPLEMENTAL_DOLLAR_CONTEXT = Regex(
             """(\+\s*\$|peak\s*pay|bonus|promo|extra\s*pay|base\s*pay|/mi\b|/hr\b|per\s*mile|surge)""",
             RegexOption.IGNORE_CASE
         )
 
-        // Never treat $/mi or $/hr lines as a payout
         private val RATE_DOLLAR_CONTEXT = Regex(
             """(/mi\b|/hr\b|per\s*mile|per\s*hour)""",
             RegexOption.IGNORE_CASE
@@ -81,7 +88,7 @@ class OfferEvaluator {
         }
 
         val normalizedText = normalizeOcrText(rawOcrText)
-        val preview = normalizedText.replace('\n', ' ').take(110)
+        val preview = normalizedText.replace('\n', ' ').take(120)
         val detectedApp = detectApplication(normalizedText)
 
         if (detectedApp == RideshareApp.UNKNOWN) {
@@ -100,31 +107,45 @@ class OfferEvaluator {
     }
 
     /**
-     * Detects DoorDash vs Uber Black using case-insensitive keyword indicators while
-     * preventing DoorDash cards (which also say "Pickup"/"Drop-off") from being
-     * misclassified as Uber Black.
+     * Detects DoorDash vs Uber Black using case-insensitive keyword indicators,
+     * including DoorDash's newer "1 stop / Customer dropoff / incl. tips / Decline" layout.
      */
     fun detectApplication(text: String): RideshareApp {
         val hasDoorDashBrand = containsWord(text, "DoorDash") || containsWord(text, "Dasher")
         val hasUberBrand = containsWord(text, "Uber") || containsWord(text, "Black") || containsWord(text, "UberBlack")
 
-        // Ignore our own threshold explanation text if it somehow appears on screen
-        val hasInclTips = Regex("""incl\.?\s*tips?""", RegexOption.IGNORE_CASE).containsMatchIn(text)
-        val doorDashScore = countIndicatorMatches(text, DOORDASH_INDICATORS) + (if (hasInclTips) 1 else 0)
+        val hasInclTips = Regex("""in[cl]{2}\.?\s*tips?""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+        val hasCustomerDropoff = Regex("""customer\s*drop[\s-]*off""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+        val hasStops = Regex("""\b\d+\s*stops?\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+
+        val doorDashScore = countIndicatorMatches(text, DOORDASH_INDICATORS) +
+            (if (hasInclTips) 1 else 0) +
+            (if (hasCustomerDropoff) 1 else 0) +
+            (if (hasStops) 1 else 0)
+
         val uberScore = countIndicatorMatches(text, UBER_INDICATORS) +
             (if (Regex("""\bdrop-off\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)) 1 else 0)
 
-        // Brand exclusivity check
-        if (hasDoorDashBrand && !hasUberBrand && doorDashScore >= 2) {
+        if (hasDoorDashBrand && !hasUberBrand && doorDashScore >= 1) {
             return RideshareApp.DOORDASH
         }
         if (hasUberBrand && !hasDoorDashBrand && uberScore >= 2) {
             return RideshareApp.UBER
         }
 
-        // If "Uber" or "Black" is completely absent, do not classify as Uber Black just from "Pickup"/"Dropoff"
+        // If neither "Uber" nor "Black" is present, any DoorDash offer pattern is DoorDash
         if (!hasUberBrand && doorDashScore >= 2) {
             return RideshareApp.DOORDASH
+        }
+
+        // Fallback if only 1 strong DoorDash cue (e.g. Accept/Decline/incl. tips) + payout + distance
+        if (!hasUberBrand && doorDashScore >= 1) {
+            val lines = nonEmptyLines(text)
+            val hasPayout = extractMainPayout(lines, allowOcrFallback = true) != null
+            val hasDist = extractPrimaryDistance(lines) != null
+            if (hasPayout && hasDist) {
+                return RideshareApp.DOORDASH
+            }
         }
 
         return when {
@@ -143,7 +164,7 @@ class OfferEvaluator {
 
     private fun evaluateDoorDash(text: String, preview: String): OfferResult {
         val lines = nonEmptyLines(text)
-        val payout = extractMainPayout(lines)
+        val payout = extractMainPayout(lines, allowOcrFallback = true)
             ?: return unableToEvaluate(
                 RideshareApp.DOORDASH,
                 "Missing DoorDash offer payout.",
@@ -220,7 +241,7 @@ class OfferEvaluator {
 
     private fun evaluateUberBlack(text: String, preview: String): OfferResult {
         val lines = nonEmptyLines(text)
-        val payout = extractMainPayout(lines)
+        val payout = extractMainPayout(lines, allowOcrFallback = false)
             ?: return unableToEvaluate(
                 RideshareApp.UBER,
                 "Missing Uber Black offer payout.",
@@ -284,11 +305,7 @@ class OfferEvaluator {
         )
     }
 
-    /**
-     * Selects the primary offer payout while ignoring per-mile/hour rates and add-ons
-     * like Peak Pay or bonuses.
-     */
-    private fun extractMainPayout(lines: List<String>): Double? {
+    private fun extractMainPayout(lines: List<String>, allowOcrFallback: Boolean): Double? {
         val primary = mutableListOf<Double>()
         val fallback = mutableListOf<Double>()
 
@@ -307,7 +324,20 @@ class OfferEvaluator {
                 }
             }
         }
-        return primary.maxOrNull() ?: fallback.maxOrNull()
+        val direct = primary.maxOrNull() ?: fallback.maxOrNull()
+        if (direct != null || !allowOcrFallback) return direct
+
+        // OCR fallback for stylized DoorDash payout fonts (e.g. "$12.50" read as "S12.50" or "12.50 Guaranteed")
+        for (line in lines) {
+            if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
+            OCR_S_DOLLAR_REGEX.find(line)?.groupValues?.get(1)?.toDoubleOrNull()?.let {
+                if (it >= 2.0) return it
+            }
+            DOORDASH_CONTEXT_AMOUNT_REGEX.find(line)?.groupValues?.get(1)?.toDoubleOrNull()?.let {
+                if (it >= 2.0) return it
+            }
+        }
+        return null
     }
 
     private fun extractPrimaryDistance(lines: List<String>): Double? {
@@ -386,6 +416,8 @@ class OfferEvaluator {
         return raw
             .replace("\r\n", "\n")
             .replace('\u00A0', ' ')
+            // Merge "$" if ML Kit put a space or newline between "$" and the amount
+            .replace(Regex("""\$\s+"""), "$")
             .replace(Regex("""[ \t]+"""), " ")
             .trim()
     }
