@@ -1,5 +1,6 @@
 package com.offerevaluator.app
 
+import android.app.Activity
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -90,7 +91,7 @@ private fun OfferEvaluatorMainScreen() {
         contract = ActivityResultContracts.StartActivityForResult()
     ) { activityResult ->
         val data = activityResult.data
-        if (activityResult.resultCode == ComponentActivity.RESULT_OK && data != null) {
+        if (activityResult.resultCode == Activity.RESULT_OK && data != null) {
             val serviceIntent = Intent(context, OfferOverlayService::class.java).apply {
                 action = OfferOverlayService.ACTION_START
                 putExtra(OfferOverlayService.EXTRA_RESULT_CODE, activityResult.resultCode)
