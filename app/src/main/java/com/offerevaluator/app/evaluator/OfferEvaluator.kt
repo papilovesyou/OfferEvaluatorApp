@@ -3,6 +3,7 @@ package com.offerevaluator.app.evaluator
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Locale
+import kotlin.math.abs
 
 class OfferEvaluator {
 
@@ -33,11 +34,13 @@ class OfferEvaluator {
             "UberBlack"
         )
 
-        // Uber's distinctive segment format: "6 min (2.1 mi)"
+        // Uber's distinctive parenthesized segment format: "9 min (3.0 mi)" or "16 mins (10.3 mi)"
         private val UBER_MIN_MI_PAIR_REGEX = Regex(
-            """\d+(?:\.\d+)?\s*mins?\s*\(\s*\d+(?:\.\d+)?\s*mi(?:les?)?\s*\)""",
+            """(\d+(?:\.\d+)?)\s*mins?\s*\(\s*(\d+(?:\.\d+)?)\s*mi(?:les?)?\s*\)""",
             RegexOption.IGNORE_CASE
         )
+
+        private val UBER_SUMMARY_BULLET_REGEX = Regex("""[•·]""")
 
         // Matches $X.XX, $X, $ 14.50, or $1,200.50
         private val DOLLAR_REGEX = Regex("""\$\s*(\d[\d,]*(?:\.\d{1,2})?)""")
@@ -64,7 +67,7 @@ class OfferEvaluator {
         )
 
         private val RATE_DOLLAR_CONTEXT = Regex(
-            """(/mi\b|/hr\b|per\s*mile|per\s*hour)""",
+            """(/mi\b|/hr\b|per\s*mile|per\s*hour|this\s*dash)""",
             RegexOption.IGNORE_CASE
         )
 
@@ -122,7 +125,6 @@ class OfferEvaluator {
         val hasAccept = containsWord(text, "Accept")
         val hasDelivery = containsWord(text, "Delivery") || containsWord(text, "Deliver")
 
-        // Count DoorDash-exclusive cues (does NOT count "Accept" by itself)
         val doorDashSpecificScore = countIndicatorMatches(text, DOORDASH_SPECIFIC_INDICATORS) +
             (if (hasInclTips) 1 else 0) +
             (if (hasCustomerDropoff) 1 else 0) +
@@ -146,7 +148,6 @@ class OfferEvaluator {
             (if (hasPickup) 1 else 0) +
             (if (hasDropoff) 1 else 0)
 
-        // 1. Explicit brand checks
         if (hasUberBrand && !hasDoorDashBrand && doorDashSpecificScore == 0) {
             return RideshareApp.UBER
         }
@@ -154,12 +155,10 @@ class OfferEvaluator {
             return RideshareApp.DOORDASH
         }
 
-        // 2. Uber layout detected even if "Black" badge text was missed by OCR
         if (doorDashSpecificScore == 0 && (uberPairCount >= 2 || (hasTrip && hasAway) || (hasUberExclusive && uberScore >= 2))) {
             return RideshareApp.UBER
         }
 
-        // 3. DoorDash layout detected via DoorDash-specific cues (NOT "Accept" alone)
         val totalDoorDashScore = doorDashSpecificScore +
             (if (hasAccept) 1 else 0) +
             (if (hasDelivery) 1 else 0)
@@ -168,7 +167,6 @@ class OfferEvaluator {
             return RideshareApp.DOORDASH
         }
 
-        // Fallback for minimal DoorDash OCR (e.g., 1 DoorDash-specific cue + payout + distance)
         if (!hasUberBrand && uberPairCount == 0 && doorDashSpecificScore >= 1) {
             val lines = nonEmptyLines(text)
             val hasPayout = extractMainPayout(lines, allowOcrFallback = true) != null
@@ -178,7 +176,6 @@ class OfferEvaluator {
             }
         }
 
-        // 4. Tie-breaker if both sets of keywords somehow appear
         return when {
             uberScore >= 2 && hasUberBrand && uberScore > totalDoorDashScore -> RideshareApp.UBER
             totalDoorDashScore >= 2 && doorDashSpecificScore >= 1 && totalDoorDashScore > uberScore -> RideshareApp.DOORDASH
@@ -397,16 +394,30 @@ class OfferEvaluator {
         val tripMinutes: Double
     )
 
+    /**
+     * Extracts Uber's pickup and trip segments while ignoring the top summary line
+     * ("25 min • 13.3 mi") so it is never double-counted with pickup.
+     */
     private fun extractUberPickupAndTrip(lines: List<String>): UberSegments? {
         var pickupMi: Double? = null
         var pickupMin: Double? = null
         var tripMi: Double? = null
         var tripMin: Double? = null
 
-        val pairedLines = mutableListOf<Pair<Double, Double>>()
+        val parenthesizedSegments = mutableListOf<Pair<Double, Double>>()
+        val fallbackNonSummaryLines = mutableListOf<Pair<Double, Double>>()
 
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
+
+            // Match Uber's parenthesized segment lines: "9 min (3.0 mi)" & "16 mins (10.3 mi)"
+            UBER_MIN_MI_PAIR_REGEX.find(line)?.let { segMatch ->
+                val segMin = segMatch.groupValues[1].toDoubleOrNull()
+                val segMi = segMatch.groupValues[2].toDoubleOrNull()
+                if (segMin != null && segMi != null) {
+                    parenthesizedSegments += segMin to segMi
+                }
+            }
 
             val dist = DISTANCE_REGEX.find(line)?.groupValues?.get(1)?.toDoubleOrNull()
             val time = TIME_REGEX.find(line)?.groupValues?.get(1)?.toDoubleOrNull()
@@ -419,8 +430,8 @@ class OfferEvaluator {
                 if (time != null && tripMin == null) tripMin = time
             }
 
-            if (dist != null && time != null) {
-                pairedLines += time to dist
+            if (dist != null && time != null && !UBER_SUMMARY_BULLET_REGEX.containsMatchIn(line)) {
+                fallbackNonSummaryLines += time to dist
             }
         }
 
@@ -428,9 +439,29 @@ class OfferEvaluator {
             return UberSegments(pickupMi, pickupMin, tripMi, tripMin)
         }
 
-        if (pairedLines.size >= 2) {
-            val (pMin, pMi) = pairedLines[0]
-            val (tMin, tMi) = pairedLines[1]
+        if (parenthesizedSegments.size >= 2) {
+            val (pMin, pMi) = parenthesizedSegments[0]
+            val (tMin, tMi) = parenthesizedSegments[1]
+            return UberSegments(
+                pickupMiles = pickupMi ?: pMi,
+                pickupMinutes = pickupMin ?: pMin,
+                tripMiles = tripMi ?: tMi,
+                tripMinutes = tripMin ?: tMin
+            )
+        }
+
+        val segmentSource = if (
+            fallbackNonSummaryLines.size >= 3 &&
+            abs(fallbackNonSummaryLines[0].first - (fallbackNonSummaryLines[1].first + fallbackNonSummaryLines[2].first)) <= 1.5
+        ) {
+            fallbackNonSummaryLines.drop(1)
+        } else {
+            fallbackNonSummaryLines
+        }
+
+        if (segmentSource.size >= 2) {
+            val (pMin, pMi) = segmentSource[0]
+            val (tMin, tMi) = segmentSource[1]
             return UberSegments(
                 pickupMiles = pickupMi ?: pMi,
                 pickupMinutes = pickupMin ?: pMin,
