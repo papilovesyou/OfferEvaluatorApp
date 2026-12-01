@@ -69,7 +69,9 @@ import com.offerevaluator.app.evaluator.EvaluationStatus
 import com.offerevaluator.app.evaluator.OfferDeduplicator
 import com.offerevaluator.app.evaluator.OfferEvaluator
 import com.offerevaluator.app.evaluator.OfferResult
+import com.offerevaluator.app.evaluator.OfferThresholds
 import com.offerevaluator.app.evaluator.RideshareApp
+import com.offerevaluator.app.evaluator.ThresholdStore
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
@@ -106,10 +108,11 @@ class OfferOverlayService : Service() {
     private val isProcessingFrame = AtomicBoolean(false)
 
     private var currentResult by mutableStateOf<OfferResult?>(null)
+    private var activeThresholds by mutableStateOf(OfferThresholds())
     private var autoScanEnabled by mutableStateOf(true)
     private var isBannerVisible by mutableStateOf(true)
     private var isProjectionActive by mutableStateOf(false)
-    private var consecutiveUnknownScans = 0
+    private var consecutiveNoOfferScans = 0
 
     private val scanRunnable = object : Runnable {
         override fun run() {
@@ -125,6 +128,7 @@ class OfferOverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        activeThresholds = ThresholdStore.load(this)
         createNotificationChannel()
     }
 
@@ -133,6 +137,8 @@ class OfferOverlayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+
+        activeThresholds = ThresholdStore.load(this)
 
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -201,6 +207,7 @@ class OfferOverlayService : Service() {
                 MaterialTheme {
                     OverlayBannerCard(
                         result = currentResult,
+                        thresholds = activeThresholds,
                         isBannerVisible = isBannerVisible,
                         autoScanEnabled = autoScanEnabled,
                         isProjectionActive = isProjectionActive,
@@ -253,7 +260,6 @@ class OfferOverlayService : Service() {
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 handler.post {
-                    // Keep the overlay alive so user can resume in 1 tap instead of disappearing
                     tearDownProjection()
                     isProjectionActive = false
                     isBannerVisible = true
@@ -273,7 +279,6 @@ class OfferOverlayService : Service() {
         screenWidth = fullWidth.coerceAtLeast(1)
         screenHeight = fullHeight.coerceAtLeast(1)
 
-        // Downscale capture to reduce RAM pressure during heavy apps like DoorDash + Camera
         val scale = minOf(1.0f, MAX_CAPTURE_WIDTH.toFloat() / screenWidth)
         val captureWidth = (screenWidth * scale).roundToInt().coerceAtLeast(1)
         val captureHeight = (screenHeight * scale).roundToInt().coerceAtLeast(1)
@@ -299,6 +304,9 @@ class OfferOverlayService : Service() {
     private fun captureAndAnalyzeLatestFrame(forceManual: Boolean = false) {
         val reader = imageReader ?: return
         if (!isProcessingFrame.compareAndSet(false, true)) return
+
+        val thresholds = ThresholdStore.load(this)
+        activeThresholds = thresholds
 
         val image = try {
             reader.acquireLatestImage()
@@ -354,40 +362,34 @@ class OfferOverlayService : Service() {
         try {
             maskOverlayArea(bitmap)
 
-val inputImage = InputImage.fromBitmap(bitmap, 0)
+            val inputImage = InputImage.fromBitmap(bitmap, 0)
             textRecognizer.process(inputImage)
                 .addOnSuccessListener { visionText ->
-                    val evaluated = offerEvaluator.evaluate(visionText.text)
+                    val evaluated = offerEvaluator.evaluate(visionText.text, thresholds)
                     val isValidOffer = evaluated.status != EvaluationStatus.UNABLE_TO_EVALUATE
                     val appSwitched = currentResult?.app != null &&
                         evaluated.app != RideshareApp.UNKNOWN &&
                         currentResult?.app != evaluated.app
 
-                    if (evaluated.app == RideshareApp.UNKNOWN) {
-                        if (forceManual) {
+                    if (isValidOffer) {
+                        consecutiveNoOfferScans = 0
+                        if (deduplicator.shouldEmit(evaluated) || forceManual || appSwitched) {
                             currentResult = evaluated
                             isBannerVisible = true
-                        } else {
-                            consecutiveUnknownScans++
-                            if (consecutiveUnknownScans >= 3 && currentResult != null) {
-                                currentResult = null
-                                deduplicator.reset()
-                            }
                         }
+                    } else if (forceManual) {
+                        currentResult = evaluated
+                        isBannerVisible = true
                     } else {
-                        consecutiveUnknownScans = 0
-                        if (isValidOffer) {
-                            if (deduplicator.shouldEmit(evaluated) || forceManual || appSwitched) {
-                                currentResult = evaluated
-                                isBannerVisible = true
-                            }
-                        } else if (forceManual || currentResult == null || appSwitched) {
-                            currentResult = evaluated
-                            isBannerVisible = true
+                        // During auto-scan, hide incomplete/idle map screens and return cleanly to WAITING FOR OFFER
+                        consecutiveNoOfferScans++
+                        if (consecutiveNoOfferScans >= 3 && currentResult != null) {
+                            currentResult = null
+                            deduplicator.reset()
                         }
                     }
                 }
-                .addOnFailureListener { e ->
+                .addOnFailureListener {
                     if (forceManual) {
                         currentResult = OfferResult(
                             app = RideshareApp.UNKNOWN,
@@ -398,7 +400,7 @@ val inputImage = InputImage.fromBitmap(bitmap, 0)
                             dollarsPerHour = null,
                             isWorthIt = false,
                             status = EvaluationStatus.UNABLE_TO_EVALUATE,
-                            errorMessage = "ML Kit OCR failed: ${e.localizedMessage}"
+                            errorMessage = "Could not read screen text. Try again."
                         )
                         isBannerVisible = true
                     }
@@ -530,6 +532,7 @@ val inputImage = InputImage.fromBitmap(bitmap, 0)
 @Composable
 private fun OverlayBannerCard(
     result: OfferResult?,
+    thresholds: OfferThresholds,
     isBannerVisible: Boolean,
     autoScanEnabled: Boolean,
     isProjectionActive: Boolean,
@@ -584,7 +587,7 @@ private fun OverlayBannerCard(
         !isProjectionActive -> "SCAN PAUSED"
         result?.status == EvaluationStatus.WORTH_IT -> "WORTH IT — ${result.app.displayName}"
         result?.status == EvaluationStatus.NOT_WORTH_IT -> "NOT WORTH IT — ${result.app.displayName}"
-        result?.status == EvaluationStatus.UNABLE_TO_EVALUATE -> "UNABLE TO EVALUATE"
+        result?.status == EvaluationStatus.UNABLE_TO_EVALUATE -> "NO ACTIVE OFFER"
         else -> "WAITING FOR OFFER"
     }
 
@@ -616,7 +619,7 @@ private fun OverlayBannerCard(
             if (!isProjectionActive) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Screen capture paused (usually after screen lock). Tap Resume below without leaving DoorDash.",
+                    text = "Screen capture paused (usually after screen lock). Tap Resume below without leaving your driver app.",
                     color = Color(0xFFFEF3C7),
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -659,19 +662,20 @@ private fun OverlayBannerCard(
             } else {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = result?.errorMessage
-                        ?: "Switch to your driver app; offers are scanned automatically.",
+                    text = if (result?.status == EvaluationStatus.UNABLE_TO_EVALUATE) {
+                        "No active DoorDash or Uber Black offer detected."
+                    } else {
+                        "Switch to your driver app; offers are scanned automatically."
+                    },
                     color = Color(0xFFE0E0E0),
                     style = MaterialTheme.typography.bodySmall
                 )
-                if (!result?.ocrPreview.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "OCR saw: ${result?.ocrPreview}",
-                        color = Color(0xFFBDBDBD),
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = thresholds.summaryText(),
+                    color = Color(0xFFBDBDBD),
+                    style = MaterialTheme.typography.labelSmall
+                )
             }
 
             Spacer(modifier = Modifier.height(10.dp))
