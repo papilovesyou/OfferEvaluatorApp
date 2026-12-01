@@ -241,19 +241,19 @@ class OfferEvaluator {
         val dollarsPerHour = roundTwoDecimals((payout / totalMinutes) * 60.0)
 
         val failedThresholds = mutableListOf<String>()
-        if (dollarsPerMile < DOORDASH_MIN_DOLLARS_PER_MILE) {
+        if (dollarsPerMile < thresholds.doorDashMinPerMile) {
             failedThresholds += String.format(
                 Locale.US,
                 "Below $%.2f/mi minimum ($%.2f/mi)",
-                DOORDASH_MIN_DOLLARS_PER_MILE,
+                thresholds.doorDashMinPerMile,
                 dollarsPerMile
             )
         }
-        if (dollarsPerHour < DOORDASH_MIN_DOLLARS_PER_HOUR) {
+        if (dollarsPerHour < thresholds.doorDashMinPerHour) {
             failedThresholds += String.format(
                 Locale.US,
                 "Below $%.2f/hr minimum ($%.2f/hr)",
-                DOORDASH_MIN_DOLLARS_PER_HOUR,
+                thresholds.doorDashMinPerHour,
                 dollarsPerHour
             )
         }
