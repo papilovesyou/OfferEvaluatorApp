@@ -16,45 +16,57 @@ class OfferEvaluator {
         const val UBER_MIN_DOLLARS_PER_MILE = 2.50
         const val UBER_MIN_DOLLARS_PER_HOUR = 45.00
 
+        // Standard DoorDash & Uber indicators (case-insensitive)
         private val DOORDASH_INDICATORS = listOf(
             "Dash",
+            "Dasher",
             "Items",
+            "Item",
             "Accept",
+            "Decline",
             "Delivery",
-            "DoorDash"
+            "Deliver",
+            "DoorDash",
+            "Guaranteed"
         )
 
         private val UBER_INDICATORS = listOf(
             "Black",
+            "Uber",
+            "UberBlack",
             "Pickup",
             "Dropoff",
-            "Uber",
             "Trip"
         )
 
-        // Matches $X.XX or $X with optional OCR spacing
-        private val DOLLAR_REGEX = Regex("""\$\s*(\d+(?:\.\d{1,2})?)""")
+        // Matches $X.XX, $X, $ 14.50, or $1,200.50
+        private val DOLLAR_REGEX = Regex("""\$\s*(\d[\d,]*(?:\.\d{1,2})?)""")
 
-        // Matches X.X mi, X mi, X.X miles (case-insensitive)
+        // Matches X.X mi, X mi, X.X miles
         private val DISTANCE_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mi|miles?)\b""", RegexOption.IGNORE_CASE)
 
-        // Matches X min, X mins, X minutes (case-insensitive)
+        // Matches X min, X mins, X minutes
         private val TIME_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mins?|minutes?)\b""", RegexOption.IGNORE_CASE)
 
-        // Supplemental dollar lines to avoid picking promos/tips/rate snippets as main payout
+        // Only treat explicit add-ons or per-unit rates as supplemental (DO NOT exclude "incl. tips")
         private val SUPPLEMENTAL_DOLLAR_CONTEXT = Regex(
-            """(peak\s*pay|bonus|promo|incl\.?\s*tip|tip\b|extra|base\s*pay|/mi|/hr|per\s*mile|surge)""",
+            """(\+\s*\$|peak\s*pay|bonus|promo|extra\s*pay|base\s*pay|/mi\b|/hr\b|per\s*mile|surge)""",
             RegexOption.IGNORE_CASE
         )
 
-        // Unrelated distance/time context (e.g., store radius or wait alerts)
+        // Never treat $/mi or $/hr lines as a payout
+        private val RATE_DOLLAR_CONTEXT = Regex(
+            """(/mi\b|/hr\b|per\s*mile|per\s*hour)""",
+            RegexOption.IGNORE_CASE
+        )
+
         private val UNRELATED_METRIC_CONTEXT = Regex(
             """(hot\s*zone|hotspot|wait\s*time|busy|schedule|earning)""",
             RegexOption.IGNORE_CASE
         )
 
         private val PICKUP_CONTEXT = Regex("""\b(pickup|pick\s*up|away)\b""", RegexOption.IGNORE_CASE)
-        private val TRIP_CONTEXT = Regex("""\b(trip|dropoff|drop\s*off)\b""", RegexOption.IGNORE_CASE)
+        private val TRIP_CONTEXT = Regex("""\b(trip|dropoff|drop-off|drop\s*off)\b""", RegexOption.IGNORE_CASE)
     }
 
     /**
@@ -69,62 +81,89 @@ class OfferEvaluator {
         }
 
         val normalizedText = normalizeOcrText(rawOcrText)
+        val preview = normalizedText.replace('\n', ' ').take(110)
         val detectedApp = detectApplication(normalizedText)
 
         if (detectedApp == RideshareApp.UNKNOWN) {
             return unableToEvaluate(
                 app = RideshareApp.UNKNOWN,
-                reason = "Could not confidently identify DoorDash or Uber Black."
+                reason = "No active DoorDash or Uber Black offer detected.",
+                ocrPreview = preview
             )
         }
 
         return when (detectedApp) {
-            RideshareApp.DOORDASH -> evaluateDoorDash(normalizedText)
-            RideshareApp.UBER -> evaluateUberBlack(normalizedText)
-            RideshareApp.UNKNOWN -> unableToEvaluate(RideshareApp.UNKNOWN, "Unknown application.")
+            RideshareApp.DOORDASH -> evaluateDoorDash(normalizedText, preview)
+            RideshareApp.UBER -> evaluateUberBlack(normalizedText, preview)
+            RideshareApp.UNKNOWN -> unableToEvaluate(RideshareApp.UNKNOWN, "Unknown application.", ocrPreview = preview)
         }
     }
 
     /**
-     * Detects which application generated the screenshot using case-insensitive
-     * word-boundary matching. Requires at least 2 distinct indicator matches
-     * and a strict lead over the competing app to avoid false positives.
+     * Detects DoorDash vs Uber Black using case-insensitive keyword indicators while
+     * preventing DoorDash cards (which also say "Pickup"/"Drop-off") from being
+     * misclassified as Uber Black.
      */
     fun detectApplication(text: String): RideshareApp {
-        val doorDashScore = countIndicatorMatches(text, DOORDASH_INDICATORS)
-        val uberScore = countIndicatorMatches(text, UBER_INDICATORS)
+        val hasDoorDashBrand = containsWord(text, "DoorDash") || containsWord(text, "Dasher")
+        val hasUberBrand = containsWord(text, "Uber") || containsWord(text, "Black") || containsWord(text, "UberBlack")
+
+        // Ignore our own threshold explanation text if it somehow appears on screen
+        val hasInclTips = Regex("""incl\.?\s*tips?""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+        val doorDashScore = countIndicatorMatches(text, DOORDASH_INDICATORS) + (if (hasInclTips) 1 else 0)
+        val uberScore = countIndicatorMatches(text, UBER_INDICATORS) +
+            (if (Regex("""\bdrop-off\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)) 1 else 0)
+
+        // Brand exclusivity check
+        if (hasDoorDashBrand && !hasUberBrand && doorDashScore >= 2) {
+            return RideshareApp.DOORDASH
+        }
+        if (hasUberBrand && !hasDoorDashBrand && uberScore >= 2) {
+            return RideshareApp.UBER
+        }
+
+        // If "Uber" or "Black" is completely absent, do not classify as Uber Black just from "Pickup"/"Dropoff"
+        if (!hasUberBrand && doorDashScore >= 2) {
+            return RideshareApp.DOORDASH
+        }
 
         return when {
             doorDashScore >= 2 && doorDashScore > uberScore -> RideshareApp.DOORDASH
-            uberScore >= 2 && uberScore > doorDashScore -> RideshareApp.UBER
+            uberScore >= 2 && hasUberBrand && uberScore > doorDashScore -> RideshareApp.UBER
             else -> RideshareApp.UNKNOWN
         }
     }
 
+    private fun containsWord(text: String, word: String): Boolean =
+        Regex("""\b${Regex.escape(word)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+
     private fun countIndicatorMatches(text: String, keywords: List<String>): Int {
-        return keywords.count { keyword ->
-            Regex("""\b${Regex.escape(keyword)}\b""", RegexOption.IGNORE_CASE)
-                .containsMatchIn(text)
-        }
+        return keywords.count { keyword -> containsWord(text, keyword) }
     }
 
-    private fun evaluateDoorDash(text: String): OfferResult {
+    private fun evaluateDoorDash(text: String, preview: String): OfferResult {
         val lines = nonEmptyLines(text)
         val payout = extractMainPayout(lines)
-            ?: return unableToEvaluate(RideshareApp.DOORDASH, "Missing DoorDash offer payout.")
+            ?: return unableToEvaluate(
+                RideshareApp.DOORDASH,
+                "Missing DoorDash offer payout.",
+                ocrPreview = preview
+            )
 
         val totalMiles = extractPrimaryDistance(lines)
             ?: return unableToEvaluate(
                 app = RideshareApp.DOORDASH,
                 reason = "Missing DoorDash delivery distance.",
-                payout = payout
+                payout = payout,
+                ocrPreview = preview
             )
 
         if (totalMiles <= 0.0) {
             return unableToEvaluate(
                 app = RideshareApp.DOORDASH,
                 reason = "Invalid distance (0 mi).",
-                payout = payout
+                payout = payout,
+                ocrPreview = preview
             )
         }
 
@@ -137,7 +176,8 @@ class OfferEvaluator {
                 app = RideshareApp.DOORDASH,
                 reason = "Invalid estimated delivery time.",
                 payout = payout,
-                totalMiles = totalMiles
+                totalMiles = totalMiles,
+                ocrPreview = preview
             )
         }
 
@@ -178,16 +218,21 @@ class OfferEvaluator {
         )
     }
 
-    private fun evaluateUberBlack(text: String): OfferResult {
+    private fun evaluateUberBlack(text: String, preview: String): OfferResult {
         val lines = nonEmptyLines(text)
         val payout = extractMainPayout(lines)
-            ?: return unableToEvaluate(RideshareApp.UBER, "Missing Uber Black offer payout.")
+            ?: return unableToEvaluate(
+                RideshareApp.UBER,
+                "Missing Uber Black offer payout.",
+                ocrPreview = preview
+            )
 
         val tripSegments = extractUberPickupAndTrip(lines)
             ?: return unableToEvaluate(
                 app = RideshareApp.UBER,
                 reason = "Incomplete Uber Black pickup/trip distance or time.",
-                payout = payout
+                payout = payout,
+                ocrPreview = preview
             )
 
         val totalMiles = tripSegments.pickupMiles + tripSegments.tripMiles
@@ -197,7 +242,8 @@ class OfferEvaluator {
             return unableToEvaluate(
                 app = RideshareApp.UBER,
                 reason = "Invalid total Uber Black distance or time.",
-                payout = payout
+                payout = payout,
+                ocrPreview = preview
             )
         }
 
@@ -239,26 +285,29 @@ class OfferEvaluator {
     }
 
     /**
-     * Selects the primary offer payout while ignoring supplemental values such as
-     * Peak Pay, bonuses, tips, or per-mile rates.
+     * Selects the primary offer payout while ignoring per-mile/hour rates and add-ons
+     * like Peak Pay or bonuses.
      */
     private fun extractMainPayout(lines: List<String>): Double? {
-        val candidates = mutableListOf<Pair<Double, Boolean>>()
+        val primary = mutableListOf<Double>()
+        val fallback = mutableListOf<Double>()
+
         for (line in lines) {
+            if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
             val isSupplementalLine = SUPPLEMENTAL_DOLLAR_CONTEXT.containsMatchIn(line)
             DOLLAR_REGEX.findAll(line).forEach { match ->
-                val value = match.groupValues[1].toDoubleOrNull()
-                if (value != null && value > 0.0) {
-                    candidates += value to isSupplementalLine
+                val cleaned = match.groupValues[1].replace(",", "")
+                val value = cleaned.toDoubleOrNull()
+                if (value != null && value >= 2.0) {
+                    if (isSupplementalLine) {
+                        fallback += value
+                    } else {
+                        primary += value
+                    }
                 }
             }
         }
-        // Prefer primary (non-supplemental) dollar amounts; choose the largest plausible offer payout
-        val primary = candidates.filter { !it.second }.map { it.first }
-        if (primary.isNotEmpty()) {
-            return primary.maxOrNull()
-        }
-        return null
+        return primary.maxOrNull() ?: fallback.maxOrNull()
     }
 
     private fun extractPrimaryDistance(lines: List<String>): Double? {
@@ -288,11 +337,6 @@ class OfferEvaluator {
         val tripMinutes: Double
     )
 
-    /**
-     * Extracts pickup and trip segments for Uber Black.
-     * Priority 1: Lines explicitly labeled with Pickup/Away and Trip/Dropoff.
-     * Priority 2: Ordered pairs where line contains both X min and Y mi (first = pickup, second = trip).
-     */
     private fun extractUberPickupAndTrip(lines: List<String>): UberSegments? {
         var pickupMi: Double? = null
         var pickupMin: Double? = null
@@ -324,7 +368,6 @@ class OfferEvaluator {
             return UberSegments(pickupMi, pickupMin, tripMi, tripMin)
         }
 
-        // Fallback if labels were separated from the time/distance lines
         if (pairedLines.size >= 2) {
             val (pMin, pMi) = pairedLines[0]
             val (tMin, tMi) = pairedLines[1]
@@ -364,7 +407,8 @@ class OfferEvaluator {
         app: RideshareApp,
         reason: String,
         payout: Double? = null,
-        totalMiles: Double? = null
+        totalMiles: Double? = null,
+        ocrPreview: String? = null
     ): OfferResult {
         return OfferResult(
             app = app,
@@ -375,15 +419,12 @@ class OfferEvaluator {
             dollarsPerHour = null,
             isWorthIt = false,
             status = EvaluationStatus.UNABLE_TO_EVALUATE,
-            errorMessage = reason
+            errorMessage = reason,
+            ocrPreview = ocrPreview
         )
     }
 }
 
-/**
- * Prevents duplicate banner updates or repeated processing when OCR scans the same
- * active offer screen multiple times per second.
- */
 class OfferDeduplicator(private val cooldownMs: Long = 12_000L) {
     private var lastSignature: String? = null
     private var lastTimestampMs: Long = 0L
