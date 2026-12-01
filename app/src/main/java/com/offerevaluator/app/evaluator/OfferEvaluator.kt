@@ -310,20 +310,20 @@ class OfferEvaluator {
         val dollarsPerMile = roundTwoDecimals(payout / totalMiles)
         val dollarsPerHour = roundTwoDecimals((payout / totalMinutes) * 60.0)
 
-        val failedThresholds = mutableListOf<String>()
-        if (dollarsPerMile < UBER_MIN_DOLLARS_PER_MILE) {
+       val failedThresholds = mutableListOf<String>()
+        if (dollarsPerMile < thresholds.uberMinPerMile) {
             failedThresholds += String.format(
                 Locale.US,
                 "Below $%.2f/mi minimum ($%.2f/mi)",
-                UBER_MIN_DOLLARS_PER_MILE,
+                thresholds.uberMinPerMile,
                 dollarsPerMile
             )
         }
-        if (dollarsPerHour < UBER_MIN_DOLLARS_PER_HOUR) {
+        if (dollarsPerHour < thresholds.uberMinPerHour) {
             failedThresholds += String.format(
                 Locale.US,
                 "Below $%.2f/hr minimum ($%.2f/hr)",
-                UBER_MIN_DOLLARS_PER_HOUR,
+                thresholds.uberMinPerHour,
                 dollarsPerHour
             )
         }
