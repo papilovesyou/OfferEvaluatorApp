@@ -201,9 +201,10 @@ class OfferOverlayService : Service() {
                         onShowBanner = { isBannerVisible = true },
                         onStopService = { stopSelf() },
                         onDrag = { dx, dy ->
-                            layoutParams.x += dx.roundToInt()
-                            layoutParams.y += dy.roundToInt()
-                            windowManager.updateViewLayout(this, layoutParams)
+                            val windowParams = this@OfferOverlayService.layoutParams
+                            windowParams.x += dx.roundToInt()
+                            windowParams.y += dy.roundToInt()
+                            windowManager.updateViewLayout(this@apply, windowParams)
                         }
                     )
                 }
