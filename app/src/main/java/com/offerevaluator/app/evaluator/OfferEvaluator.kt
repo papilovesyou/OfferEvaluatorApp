@@ -17,7 +17,6 @@ class OfferEvaluator {
         const val UBER_MIN_DOLLARS_PER_MILE = 2.50
         const val UBER_MIN_DOLLARS_PER_HOUR = 45.00
 
-        // DoorDash-exclusive / strong signals (shared "Accept" is NOT treated as DoorDash-exclusive)
         private val DOORDASH_SPECIFIC_INDICATORS = listOf(
             "DoorDash",
             "Dasher",
@@ -34,7 +33,6 @@ class OfferEvaluator {
             "UberBlack"
         )
 
-        // Uber's distinctive parenthesized segment format: "9 min (3.0 mi)" or "16 mins (10.3 mi)"
         private val UBER_MIN_MI_PAIR_REGEX = Regex(
             """(\d+(?:\.\d+)?)\s*mins?\s*\(\s*(\d+(?:\.\d+)?)\s*mi(?:les?)?\s*\)""",
             RegexOption.IGNORE_CASE
@@ -45,8 +43,8 @@ class OfferEvaluator {
         // Matches $X.XX, $X, $ 14.50, or $1,200.50
         private val DOLLAR_REGEX = Regex("""\$\s*(\d[\d,]*(?:\.\d{1,2})?)""")
 
-        // Fallback if ML Kit misreads DoorDash's bold "$" as "S" (e.g. S12.50)
-        private val OCR_S_DOLLAR_REGEX = Regex("""(?:^|\s)[S$]\s*(\d+(?:\.\d{2}))\b""")
+        // Fallback if ML Kit misreads DoorDash's bold "$" as "S" (e.g. S12.50 or S715)
+        private val OCR_S_DOLLAR_REGEX = Regex("""(?:^|\s)[S$]\s*(\d+(?:\.\d{2})?)\b""")
 
         // Fallback for DoorDash "12.50 Guaranteed" / "12.50 incl. tips" if $ was dropped
         private val DOORDASH_CONTEXT_AMOUNT_REGEX = Regex(
@@ -57,10 +55,15 @@ class OfferEvaluator {
         // Matches X.X mi, X mi, X.X miles
         private val DISTANCE_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mi|miles?)\b""", RegexOption.IGNORE_CASE)
 
+        // Matches "1 hr 8 min", "2 hrs", "1 hour 20 mins"
+        private val HOURS_MINUTES_REGEX = Regex(
+            """(\d+(?:\.\d+)?)\s*(?:hrs?|hours?)(?:\s*(\d+(?:\.\d+)?)\s*(?:mins?|minutes?))?""",
+            RegexOption.IGNORE_CASE
+        )
+
         // Matches X min, X mins, X minutes
         private val TIME_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mins?|minutes?)\b""", RegexOption.IGNORE_CASE)
 
-        // Only treat explicit add-ons or per-unit rates as supplemental (never exclude "incl. tips")
         private val SUPPLEMENTAL_DOLLAR_CONTEXT = Regex(
             """(\+\s*\$|peak\s*pay|bonus|promo|extra\s*pay|base\s*pay|/mi\b|/hr\b|per\s*mile|surge)""",
             RegexOption.IGNORE_CASE
@@ -80,9 +83,6 @@ class OfferEvaluator {
         private val TRIP_CONTEXT = Regex("""\b(trip|dropoff|drop-off|drop\s*off)\b""", RegexOption.IGNORE_CASE)
     }
 
-    /**
-     * Evaluates raw OCR text obtained from Google ML Kit's `Text.text`.
-     */
     fun evaluate(
         rawOcrText: String?,
         thresholds: OfferThresholds = OfferThresholds()
@@ -106,23 +106,20 @@ class OfferEvaluator {
             )
         }
 
-   return when (detectedApp) {
+        return when (detectedApp) {
             RideshareApp.DOORDASH -> evaluateDoorDash(normalizedText, preview, thresholds)
             RideshareApp.UBER -> evaluateUberBlack(normalizedText, preview, thresholds)
             RideshareApp.UNKNOWN -> unableToEvaluate(RideshareApp.UNKNOWN, "Unknown application.", ocrPreview = preview)
         }
     }
 
-    /**
-     * Strictly separates DoorDash from Uber Black so shared words like "Accept",
-     * "Pickup", or "Dropoff" never cause Uber rides to be evaluated with DoorDash rules.
-     */
     fun detectApplication(text: String): RideshareApp {
         val hasDoorDashBrand = containsWord(text, "DoorDash") || containsWord(text, "Dasher")
         val hasUberBrand = UBER_BRAND_INDICATORS.any { containsWord(text, it) }
 
         val hasInclTips = Regex("""in[cl]{2}\.?\s*tips?""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val hasCustomerDropoff = Regex("""customer\s*drop[\s-]*off""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+        val hasMultipleDropoffs = Regex("""multiple\s*drop[\s-]*offs?""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val hasStops = Regex("""\b\d+\s*stops?\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val hasDeliverBy = Regex("""\bdeliver\s+by\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val hasAccept = containsWord(text, "Accept")
@@ -130,7 +127,7 @@ class OfferEvaluator {
 
         val doorDashSpecificScore = countIndicatorMatches(text, DOORDASH_SPECIFIC_INDICATORS) +
             (if (hasInclTips) 1 else 0) +
-            (if (hasCustomerDropoff) 1 else 0) +
+            (if (hasCustomerDropoff || hasMultipleDropoffs) 1 else 0) +
             (if (hasStops) 1 else 0) +
             (if (hasDeliverBy) 1 else 0)
 
@@ -189,11 +186,10 @@ class OfferEvaluator {
     private fun containsWord(text: String, word: String): Boolean =
         Regex("""\b${Regex.escape(word)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
 
-    private fun countIndicatorMatches(text: String, keywords: List<String>): Int {
-        return keywords.count { keyword -> containsWord(text, keyword) }
-    }
+    private fun countIndicatorMatches(text: String, keywords: List<String>): Int =
+        keywords.count { keyword -> containsWord(text, keyword) }
 
- private fun evaluateDoorDash(
+    private fun evaluateDoorDash(
         text: String,
         preview: String,
         thresholds: OfferThresholds
@@ -206,13 +202,17 @@ class OfferEvaluator {
                 ocrPreview = preview
             )
 
-        val totalMiles = extractPrimaryDistance(lines)
+        val rawDistance = extractPrimaryDistanceInfo(lines)
             ?: return unableToEvaluate(
                 app = RideshareApp.DOORDASH,
                 reason = "Missing DoorDash delivery distance.",
                 payout = payout,
                 ocrPreview = preview
             )
+
+        val extractedMinutes = extractPrimaryMinutes(lines)
+        val timeWasEstimated = extractedMinutes == null
+        val totalMiles = fixDroppedDistanceDecimal(rawDistance.first, rawDistance.second, extractedMinutes)
 
         if (totalMiles <= 0.0) {
             return unableToEvaluate(
@@ -223,10 +223,7 @@ class OfferEvaluator {
             )
         }
 
-        val extractedMinutes = extractPrimaryMinutes(lines)
-        val timeWasEstimated = extractedMinutes == null
         val totalMinutes = extractedMinutes ?: (totalMiles * DOORDASH_EST_MINUTES_PER_MILE)
-
         if (totalMinutes <= 0.0) {
             return unableToEvaluate(
                 app = RideshareApp.DOORDASH,
@@ -274,7 +271,7 @@ class OfferEvaluator {
         )
     }
 
-   private fun evaluateUberBlack(
+    private fun evaluateUberBlack(
         text: String,
         preview: String,
         thresholds: OfferThresholds
@@ -310,7 +307,7 @@ class OfferEvaluator {
         val dollarsPerMile = roundTwoDecimals(payout / totalMiles)
         val dollarsPerHour = roundTwoDecimals((payout / totalMinutes) * 60.0)
 
-       val failedThresholds = mutableListOf<String>()
+        val failedThresholds = mutableListOf<String>()
         if (dollarsPerMile < thresholds.uberMinPerMile) {
             failedThresholds += String.format(
                 Locale.US,
@@ -344,6 +341,19 @@ class OfferEvaluator {
         )
     }
 
+    /**
+     * Parses dollar amounts and restores OCR-dropped decimals on 3-4 digit integers
+     * (e.g. "$715" -> "$7.15", "$1250" -> "$12.50") since offer payouts always display cents.
+     */
+    private fun parseDollarToken(rawDigits: String): Double? {
+        val cleaned = rawDigits.replace(",", "")
+        val parsed = cleaned.toDoubleOrNull() ?: return null
+        if (!cleaned.contains(".") && cleaned.length in 3..4 && parsed >= 100.0) {
+            return parsed / 100.0
+        }
+        return parsed
+    }
+
     private fun extractMainPayout(lines: List<String>, allowOcrFallback: Boolean): Double? {
         val primary = mutableListOf<Double>()
         val fallback = mutableListOf<Double>()
@@ -352,8 +362,7 @@ class OfferEvaluator {
             if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
             val isSupplementalLine = SUPPLEMENTAL_DOLLAR_CONTEXT.containsMatchIn(line)
             DOLLAR_REGEX.findAll(line).forEach { match ->
-                val cleaned = match.groupValues[1].replace(",", "")
-                val value = cleaned.toDoubleOrNull()
+                val value = parseDollarToken(match.groupValues[1])
                 if (value != null && value >= 2.0) {
                     if (isSupplementalLine) {
                         fallback += value
@@ -368,8 +377,9 @@ class OfferEvaluator {
 
         for (line in lines) {
             if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
-            OCR_S_DOLLAR_REGEX.find(line)?.groupValues?.get(1)?.toDoubleOrNull()?.let {
-                if (it >= 2.0) return it
+            OCR_S_DOLLAR_REGEX.find(line)?.groupValues?.get(1)?.let { token ->
+                val v = parseDollarToken(token)
+                if (v != null && v >= 2.0) return v
             }
             DOORDASH_CONTEXT_AMOUNT_REGEX.find(line)?.groupValues?.get(1)?.toDoubleOrNull()?.let {
                 if (it >= 2.0) return it
@@ -378,22 +388,48 @@ class OfferEvaluator {
         return null
     }
 
-    private fun extractPrimaryDistance(lines: List<String>): Double? {
+    private fun extractPrimaryDistance(lines: List<String>): Double? =
+        extractPrimaryDistanceInfo(lines)?.first
+
+    private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolean>? {
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
             val match = DISTANCE_REGEX.find(line) ?: continue
-            val value = match.groupValues[1].toDoubleOrNull()
-            if (value != null && value > 0.0) return value
+            val token = match.groupValues[1]
+            val value = token.toDoubleOrNull()
+            if (value != null && value > 0.0) {
+                return value to token.contains(".")
+            }
         }
         return null
+    }
+
+    private fun fixDroppedDistanceDecimal(
+        miles: Double,
+        hadDecimal: Boolean,
+        minutes: Double?
+    ): Double {
+        if (hadDecimal || miles < 20.0 || minutes == null || minutes <= 0.0) return miles
+        val impliedMph = miles / (minutes / 60.0)
+        return if (impliedMph > 85.0) miles / 10.0 else miles
+    }
+
+    private fun extractMinutesFromLine(line: String): Double? {
+        HOURS_MINUTES_REGEX.find(line)?.let { hrMatch ->
+            val hours = hrMatch.groupValues[1].toDoubleOrNull() ?: 0.0
+            val mins = hrMatch.groupValues[2].toDoubleOrNull() ?: 0.0
+            val total = (hours * 60.0) + mins
+            if (total > 0.0) return total
+        }
+        val minMatch = TIME_REGEX.find(line) ?: return null
+        val mins = minMatch.groupValues[1].toDoubleOrNull()
+        return if (mins != null && mins > 0.0) mins else null
     }
 
     private fun extractPrimaryMinutes(lines: List<String>): Double? {
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
-            val match = TIME_REGEX.find(line) ?: continue
-            val value = match.groupValues[1].toDoubleOrNull()
-            if (value != null && value > 0.0) return value
+            extractMinutesFromLine(line)?.let { return it }
         }
         return null
     }
@@ -405,10 +441,6 @@ class OfferEvaluator {
         val tripMinutes: Double
     )
 
-    /**
-     * Extracts Uber's pickup and trip segments while ignoring the top summary line
-     * ("25 min • 13.3 mi") so it is never double-counted with pickup.
-     */
     private fun extractUberPickupAndTrip(lines: List<String>): UberSegments? {
         var pickupMi: Double? = null
         var pickupMin: Double? = null
@@ -421,17 +453,23 @@ class OfferEvaluator {
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
 
-            // Match Uber's parenthesized segment lines: "9 min (3.0 mi)" & "16 mins (10.3 mi)"
             UBER_MIN_MI_PAIR_REGEX.find(line)?.let { segMatch ->
                 val segMin = segMatch.groupValues[1].toDoubleOrNull()
-                val segMi = segMatch.groupValues[2].toDoubleOrNull()
-                if (segMin != null && segMi != null) {
+                val segMiToken = segMatch.groupValues[2]
+                val rawMi = segMiToken.toDoubleOrNull()
+                if (segMin != null && rawMi != null) {
+                    val segMi = fixDroppedDistanceDecimal(rawMi, segMiToken.contains("."), segMin)
                     parenthesizedSegments += segMin to segMi
                 }
             }
 
-            val dist = DISTANCE_REGEX.find(line)?.groupValues?.get(1)?.toDoubleOrNull()
-            val time = TIME_REGEX.find(line)?.groupValues?.get(1)?.toDoubleOrNull()
+            val distMatch = DISTANCE_REGEX.find(line)
+            val distToken = distMatch?.groupValues?.get(1)
+            val rawDist = distToken?.toDoubleOrNull()
+            val time = extractMinutesFromLine(line)
+            val dist = if (rawDist != null && distToken != null) {
+                fixDroppedDistanceDecimal(rawDist, distToken.contains("."), time)
+            } else null
 
             if (PICKUP_CONTEXT.containsMatchIn(line)) {
                 if (dist != null && pickupMi == null) pickupMi = dist
