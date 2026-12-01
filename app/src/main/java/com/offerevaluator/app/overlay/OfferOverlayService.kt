@@ -96,11 +96,13 @@ class OfferOverlayService : Service() {
     private var lifecycleOwner: OverlayLifecycleOwner? = null
 
     private var mediaProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
     private var screenWidth = 1080
     private var screenHeight = 1920
+    private var isServiceDestroyed = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -115,20 +117,21 @@ class OfferOverlayService : Service() {
     private var isProjectionActive by mutableStateOf(false)
     private var consecutiveNoOfferScans = 0
 
-private val scanRunnable = object : Runnable {
-    override fun run() {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (autoScanEnabled && isProjectionActive && pm.isInteractive) {
-            captureAndAnalyzeLatestFrame()
+    private val scanRunnable = object : Runnable {
+        override fun run() {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (autoScanEnabled && isProjectionActive && pm.isInteractive) {
+                captureAndAnalyzeLatestFrame()
+            }
+            handler.postDelayed(this, SCAN_INTERVAL_MS)
         }
-        handler.postDelayed(this, SCAN_INTERVAL_MS)
     }
-}
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        isServiceDestroyed = false
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         activeThresholds = ThresholdStore.load(this)
         createNotificationChannel()
@@ -142,17 +145,6 @@ private val scanRunnable = object : Runnable {
 
         activeThresholds = ThresholdStore.load(this)
 
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
             ?: Activity.RESULT_CANCELED
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -163,19 +155,43 @@ private val scanRunnable = object : Runnable {
         }
 
         if (resultCode != Activity.RESULT_OK || resultData == null) {
-            if (overlayView == null) {
-                stopSelf()
-            }
-            return START_NOT_STICKY
+            // Revived via START_STICKY after low-memory kill: keep overlay alive in Paused mode
+            startForegroundWithType(isMediaProjection = false)
+            isProjectionActive = false
+            setupOverlayWindow()
+            isBannerVisible = true
+            return START_STICKY
         }
 
+        startForegroundWithType(isMediaProjection = true)
         setupOverlayWindow()
         setupMediaProjection(resultCode, resultData)
 
         handler.removeCallbacks(scanRunnable)
         handler.postDelayed(scanRunnable, 800L)
 
-        return START_NOT_STICKY
+        return START_STICKY
+    }
+
+    private fun startForegroundWithType(isMediaProjection: Boolean) {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val type = if (isMediaProjection) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
+            startForeground(NOTIFICATION_ID, notification, type)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val type = if (isMediaProjection) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                0
+            }
+            startForeground(NOTIFICATION_ID, notification, type)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
     }
 
     private fun setupOverlayWindow() {
@@ -259,15 +275,22 @@ private val scanRunnable = object : Runnable {
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = projectionManager.getMediaProjection(resultCode, data)
-        projection.registerCallback(object : MediaProjection.Callback() {
+        val callback = object : MediaProjection.Callback() {
             override fun onStop() {
                 handler.post {
+                    if (isServiceDestroyed) return@post
                     tearDownProjection()
                     isProjectionActive = false
                     isBannerVisible = true
+                    try {
+                        startForegroundWithType(isMediaProjection = false)
+                    } catch (_: Exception) {
+                    }
                 }
             }
-        }, handler)
+        }
+        projectionCallback = callback
+        projection.registerCallback(callback, handler)
         mediaProjection = projection
 
         val (fullWidth, fullHeight) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -325,6 +348,7 @@ private val scanRunnable = object : Runnable {
         val bitmap = try {
             val plane = image.planes[0]
             val buffer = plane.buffer
+            buffer.rewind()
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
             val rowPadding = rowStride - pixelStride * image.width
@@ -383,7 +407,6 @@ private val scanRunnable = object : Runnable {
                         currentResult = evaluated
                         isBannerVisible = true
                     } else {
-                        // During auto-scan, hide incomplete/idle map screens and return cleanly to WAITING FOR OFFER
                         consecutiveNoOfferScans++
                         if (consecutiveNoOfferScans >= 3 && currentResult != null) {
                             currentResult = null
@@ -447,11 +470,25 @@ private val scanRunnable = object : Runnable {
         virtualDisplay = null
         imageReader?.close()
         imageReader = null
-        mediaProjection?.stop()
+
+        val proj = mediaProjection
+        val cb = projectionCallback
+        if (proj != null && cb != null) {
+            try {
+                proj.unregisterCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        projectionCallback = null
+        try {
+            proj?.stop()
+        } catch (_: Exception) {
+        }
         mediaProjection = null
     }
 
     override fun onDestroy() {
+        isServiceDestroyed = true
         handler.removeCallbacks(scanRunnable)
         tearDownProjection()
         textRecognizer.close()
