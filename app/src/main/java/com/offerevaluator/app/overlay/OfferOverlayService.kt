@@ -10,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -67,6 +69,7 @@ import com.offerevaluator.app.evaluator.EvaluationStatus
 import com.offerevaluator.app.evaluator.OfferDeduplicator
 import com.offerevaluator.app.evaluator.OfferEvaluator
 import com.offerevaluator.app.evaluator.OfferResult
+import com.offerevaluator.app.evaluator.RideshareApp
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
@@ -278,20 +281,30 @@ class OfferOverlayService : Service() {
             )
             rawBitmap.copyPixelsFromBuffer(buffer)
 
-            if (rowPadding == 0) {
+            val cropped = if (rowPadding == 0) {
                 rawBitmap
             } else {
                 Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height).also {
                     rawBitmap.recycle()
                 }
             }
+
+            if (cropped.isMutable) {
+                cropped
+            } else {
+                cropped.copy(Bitmap.Config.ARGB_8888, true).also {
+                    cropped.recycle()
+                }
+            }
         } catch (_: Exception) {
-            image.close()
             isProcessingFrame.set(false)
             return
         } finally {
             image.close()
         }
+
+        // Mask out our own floating overlay banner so ML Kit never reads the overlay itself
+        maskOverlayArea(bitmap)
 
         val inputImage = InputImage.fromBitmap(bitmap, 0)
         textRecognizer.process(inputImage)
@@ -299,8 +312,6 @@ class OfferOverlayService : Service() {
                 val evaluated = offerEvaluator.evaluate(visionText.text)
                 val isValidOffer = evaluated.status != EvaluationStatus.UNABLE_TO_EVALUATE
 
-                // During background auto-scan, only show banner when an offer is detected
-                // or when manually triggered by the user.
                 if (isValidOffer) {
                     if (deduplicator.shouldEmit(evaluated) || forceManual) {
                         currentResult = evaluated
@@ -314,7 +325,7 @@ class OfferOverlayService : Service() {
             .addOnFailureListener { e ->
                 if (forceManual) {
                     currentResult = OfferResult(
-                        app = com.offerevaluator.app.evaluator.RideshareApp.UNKNOWN,
+                        app = RideshareApp.UNKNOWN,
                         payout = null,
                         totalMiles = null,
                         totalMinutes = null,
@@ -331,6 +342,27 @@ class OfferOverlayService : Service() {
                 bitmap.recycle()
                 isProcessingFrame.set(false)
             }
+    }
+
+    private fun maskOverlayArea(bitmap: Bitmap) {
+        val view = overlayView ?: return
+        if (!view.isAttachedToWindow || view.width <= 0 || view.height <= 0) return
+
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+
+        val canvas = Canvas(bitmap)
+        val paint = Paint().apply {
+            color = android.graphics.Color.BLACK
+            style = Paint.Style.FILL
+        }
+        canvas.drawRect(
+            loc[0].toFloat(),
+            loc[1].toFloat(),
+            (loc[0] + view.width).toFloat(),
+            (loc[1] + view.height).toFloat(),
+            paint
+        )
     }
 
     private fun tearDownProjection() {
@@ -391,7 +423,7 @@ class OfferOverlayService : Service() {
 
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setContentTitle("Offer Evaluator Active")
-            .setContentText("Monitoring screen for DoorDash & Uber Black offers")
+            .setContentText("Monitoring screen for incoming offers")
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .setContentIntent(openAppIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
@@ -460,9 +492,9 @@ private fun OverlayBannerCard(
     }
 
     val bannerColor = when (result?.status) {
-        EvaluationStatus.WORTH_IT -> Color(0xEE1B5E20)         // GREEN BANNER
-        EvaluationStatus.NOT_WORTH_IT -> Color(0xEEB71C1C)     // RED BANNER
-        EvaluationStatus.UNABLE_TO_EVALUATE, null -> Color(0xEE424242) // GRAY BANNER
+        EvaluationStatus.WORTH_IT -> Color(0xEE1B5E20)
+        EvaluationStatus.NOT_WORTH_IT -> Color(0xEEB71C1C)
+        EvaluationStatus.UNABLE_TO_EVALUATE, null -> Color(0xEE424242)
     }
 
     val bannerTitle = when (result?.status) {
@@ -537,10 +569,18 @@ private fun OverlayBannerCard(
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = result?.errorMessage
-                        ?: "Open DoorDash or Uber Black; offers are detected automatically.",
+                        ?: "Switch to your driver app; offers are scanned automatically.",
                     color = Color(0xFFE0E0E0),
                     style = MaterialTheme.typography.bodySmall
                 )
+                if (!result?.ocrPreview.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "OCR saw: ${result?.ocrPreview}",
+                        color = Color(0xFFBDBDBD),
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
