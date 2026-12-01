@@ -87,7 +87,7 @@ class OfferOverlayService : Service() {
         private const val NOTIFICATION_CHANNEL_ID = "offer_evaluator_channel"
         private const val NOTIFICATION_ID = 1001
         private const val SCAN_INTERVAL_MS = 2000L
-        private const val MAX_CAPTURE_WIDTH = 900
+        private const val MAX_CAPTURE_WIDTH = 1200
     }
 
     private lateinit var windowManager: WindowManager
