@@ -83,7 +83,8 @@ class OfferOverlayService : Service() {
 
         private const val NOTIFICATION_CHANNEL_ID = "offer_evaluator_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val SCAN_INTERVAL_MS = 1800L
+        private const val SCAN_INTERVAL_MS = 2000L
+        private const val MAX_CAPTURE_WIDTH = 900
     }
 
     private lateinit var windowManager: WindowManager
@@ -95,6 +96,9 @@ class OfferOverlayService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
+    private var screenWidth = 1080
+    private var screenHeight = 1920
+
     private val handler = Handler(Looper.getMainLooper())
     private val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val offerEvaluator = OfferEvaluator()
@@ -104,10 +108,11 @@ class OfferOverlayService : Service() {
     private var currentResult by mutableStateOf<OfferResult?>(null)
     private var autoScanEnabled by mutableStateOf(true)
     private var isBannerVisible by mutableStateOf(true)
+    private var isProjectionActive by mutableStateOf(false)
 
     private val scanRunnable = object : Runnable {
         override fun run() {
-            if (autoScanEnabled) {
+            if (autoScanEnabled && isProjectionActive) {
                 captureAndAnalyzeLatestFrame()
             }
             handler.postDelayed(this, SCAN_INTERVAL_MS)
@@ -149,7 +154,9 @@ class OfferOverlayService : Service() {
         }
 
         if (resultCode != Activity.RESULT_OK || resultData == null) {
-            stopSelf()
+            if (overlayView == null) {
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
 
@@ -195,19 +202,30 @@ class OfferOverlayService : Service() {
                         result = currentResult,
                         isBannerVisible = isBannerVisible,
                         autoScanEnabled = autoScanEnabled,
+                        isProjectionActive = isProjectionActive,
                         onToggleAutoScan = { autoScanEnabled = !autoScanEnabled },
                         onManualScan = {
-                            deduplicator.reset()
-                            captureAndAnalyzeLatestFrame(forceManual = true)
+                            if (isProjectionActive) {
+                                deduplicator.reset()
+                                captureAndAnalyzeLatestFrame(forceManual = true)
+                            } else {
+                                launchResumeCapture()
+                            }
                         },
+                        onResumeCapture = { launchResumeCapture() },
                         onHideBanner = { isBannerVisible = false },
                         onShowBanner = { isBannerVisible = true },
                         onStopService = { stopSelf() },
                         onDrag = { dx, dy ->
-                            val windowParams = this@OfferOverlayService.layoutParams
-                            windowParams.x += dx.roundToInt()
-                            windowParams.y += dy.roundToInt()
-                            windowManager.updateViewLayout(this@apply, windowParams)
+                            try {
+                                if (this@apply.isAttachedToWindow) {
+                                    val windowParams = this@OfferOverlayService.layoutParams
+                                    windowParams.x += dx.roundToInt()
+                                    windowParams.y += dy.roundToInt()
+                                    windowManager.updateViewLayout(this@apply, windowParams)
+                                }
+                            } catch (_: Exception) {
+                            }
                         }
                     )
                 }
@@ -218,6 +236,13 @@ class OfferOverlayService : Service() {
         windowManager.addView(composeView, layoutParams)
     }
 
+    private fun launchResumeCapture() {
+        val intent = Intent(this, ResumeCaptureActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+    }
+
     private fun setupMediaProjection(resultCode: Int, data: Intent) {
         tearDownProjection()
 
@@ -226,29 +251,48 @@ class OfferOverlayService : Service() {
         val projection = projectionManager.getMediaProjection(resultCode, data)
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                handler.post { stopSelf() }
+                handler.post {
+                    // Keep the overlay alive so user can resume in 1 tap instead of disappearing
+                    tearDownProjection()
+                    isProjectionActive = false
+                    isBannerVisible = true
+                }
             }
         }, handler)
         mediaProjection = projection
 
-        val metrics = resources.displayMetrics
-        val width = metrics.widthPixels
-        val height = metrics.heightPixels
-        val densityDpi = resources.configuration.densityDpi
+        val (fullWidth, fullHeight) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val metrics = resources.displayMetrics
+            metrics.widthPixels to metrics.heightPixels
+        }
 
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        screenWidth = fullWidth.coerceAtLeast(1)
+        screenHeight = fullHeight.coerceAtLeast(1)
+
+        // Downscale capture to reduce RAM pressure during heavy apps like DoorDash + Camera
+        val scale = minOf(1.0f, MAX_CAPTURE_WIDTH.toFloat() / screenWidth)
+        val captureWidth = (screenWidth * scale).roundToInt().coerceAtLeast(1)
+        val captureHeight = (screenHeight * scale).roundToInt().coerceAtLeast(1)
+        val densityDpi = (resources.configuration.densityDpi * scale).roundToInt().coerceAtLeast(120)
+
+        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
         imageReader = reader
 
         virtualDisplay = projection.createVirtualDisplay(
             "OfferEvaluatorDisplay",
-            width,
-            height,
+            captureWidth,
+            captureHeight,
             densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader.surface,
             null,
             handler
         )
+
+        isProjectionActive = true
     }
 
     private fun captureAndAnalyzeLatestFrame(forceManual: Boolean = false) {
@@ -257,7 +301,7 @@ class OfferOverlayService : Service() {
 
         val image = try {
             reader.acquireLatestImage()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             isProcessingFrame.set(false)
             return
         }
@@ -296,56 +340,62 @@ class OfferOverlayService : Service() {
                     cropped.recycle()
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             isProcessingFrame.set(false)
             return
         } finally {
-            image.close()
+            try {
+                image.close()
+            } catch (_: Throwable) {
+            }
         }
 
-        // Mask out our own floating overlay banner so ML Kit never reads the overlay itself
-        maskOverlayArea(bitmap)
+        try {
+            maskOverlayArea(bitmap)
 
-        val inputImage = InputImage.fromBitmap(bitmap, 0)
-        textRecognizer.process(inputImage)
-            .addOnSuccessListener { visionText ->
-val evaluated = offerEvaluator.evaluate(visionText.text)
-                val isValidOffer = evaluated.status != EvaluationStatus.UNABLE_TO_EVALUATE
+            val inputImage = InputImage.fromBitmap(bitmap, 0)
+            textRecognizer.process(inputImage)
+                .addOnSuccessListener { visionText ->
+                    val evaluated = offerEvaluator.evaluate(visionText.text)
+                    val isValidOffer = evaluated.status != EvaluationStatus.UNABLE_TO_EVALUATE
 
-                if (isValidOffer) {
-                    if (deduplicator.shouldEmit(evaluated) || forceManual) {
+                    if (isValidOffer) {
+                        if (deduplicator.shouldEmit(evaluated) || forceManual) {
+                            currentResult = evaluated
+                            isBannerVisible = true
+                        }
+                    } else if (forceManual) {
+                        currentResult = evaluated
+                        isBannerVisible = true
+                    } else if (evaluated.app != RideshareApp.UNKNOWN && currentResult == null) {
                         currentResult = evaluated
                         isBannerVisible = true
                     }
-                } else if (forceManual) {
-                    currentResult = evaluated
-                    isBannerVisible = true
-                } else if (evaluated.app != RideshareApp.UNKNOWN && currentResult == null) {
-                    // Show partial detection only if no valid offer is already displayed
-                    currentResult = evaluated
-                    isBannerVisible = true
                 }
-            }
-            .addOnFailureListener { e ->
-                if (forceManual) {
-                    currentResult = OfferResult(
-                        app = RideshareApp.UNKNOWN,
-                        payout = null,
-                        totalMiles = null,
-                        totalMinutes = null,
-                        dollarsPerMile = null,
-                        dollarsPerHour = null,
-                        isWorthIt = false,
-                        status = EvaluationStatus.UNABLE_TO_EVALUATE,
-                        errorMessage = "ML Kit OCR failed: ${e.localizedMessage}"
-                    )
-                    isBannerVisible = true
+                .addOnFailureListener { e ->
+                    if (forceManual) {
+                        currentResult = OfferResult(
+                            app = RideshareApp.UNKNOWN,
+                            payout = null,
+                            totalMiles = null,
+                            totalMinutes = null,
+                            dollarsPerMile = null,
+                            dollarsPerHour = null,
+                            isWorthIt = false,
+                            status = EvaluationStatus.UNABLE_TO_EVALUATE,
+                            errorMessage = "ML Kit OCR failed: ${e.localizedMessage}"
+                        )
+                        isBannerVisible = true
+                    }
                 }
-            }
-            .addOnCompleteListener {
-                bitmap.recycle()
-                isProcessingFrame.set(false)
-            }
+                .addOnCompleteListener {
+                    bitmap.recycle()
+                    isProcessingFrame.set(false)
+                }
+        } catch (_: Throwable) {
+            bitmap.recycle()
+            isProcessingFrame.set(false)
+        }
     }
 
     private fun maskOverlayArea(bitmap: Bitmap) {
@@ -355,16 +405,20 @@ val evaluated = offerEvaluator.evaluate(visionText.text)
         val loc = IntArray(2)
         view.getLocationOnScreen(loc)
 
+        val scaleX = bitmap.width.toFloat() / screenWidth.coerceAtLeast(1)
+        val scaleY = bitmap.height.toFloat() / screenHeight.coerceAtLeast(1)
+        val pad = 12f
+
         val canvas = Canvas(bitmap)
         val paint = Paint().apply {
             color = android.graphics.Color.BLACK
             style = Paint.Style.FILL
         }
         canvas.drawRect(
-            loc[0].toFloat(),
-            loc[1].toFloat(),
-            (loc[0] + view.width).toFloat(),
-            (loc[1] + view.height).toFloat(),
+            (loc[0] * scaleX - pad).coerceAtLeast(0f),
+            (loc[1] * scaleY - pad).coerceAtLeast(0f),
+            ((loc[0] + view.width) * scaleX + pad).coerceAtMost(bitmap.width.toFloat()),
+            ((loc[1] + view.height) * scaleY + pad).coerceAtMost(bitmap.height.toFloat()),
             paint
         )
     }
@@ -384,7 +438,10 @@ val evaluated = offerEvaluator.evaluate(visionText.text)
         textRecognizer.close()
 
         overlayView?.let { view ->
-            windowManager.removeView(view)
+            try {
+                windowManager.removeView(view)
+            } catch (_: Exception) {
+            }
         }
         overlayView = null
 
@@ -460,8 +517,10 @@ private fun OverlayBannerCard(
     result: OfferResult?,
     isBannerVisible: Boolean,
     autoScanEnabled: Boolean,
+    isProjectionActive: Boolean,
     onToggleAutoScan: () -> Unit,
     onManualScan: () -> Unit,
+    onResumeCapture: () -> Unit,
     onHideBanner: () -> Unit,
     onShowBanner: () -> Unit,
     onStopService: () -> Unit,
@@ -478,7 +537,7 @@ private fun OverlayBannerCard(
         Surface(
             modifier = dragModifier,
             shape = RoundedCornerShape(24.dp),
-            color = Color(0xDD1F2937),
+            color = if (isProjectionActive) Color(0xDD1F2937) else Color(0xDDB45309),
             shadowElevation = 6.dp
         ) {
             Row(
@@ -486,7 +545,11 @@ private fun OverlayBannerCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Offer Eval", color = Color.White, fontWeight = FontWeight.Bold)
+                Text(
+                    if (isProjectionActive) "Offer Eval" else "Paused",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
                 TextButton(onClick = onShowBanner) {
                     Text("Show", color = Color(0xFF93C5FD))
                 }
@@ -495,17 +558,19 @@ private fun OverlayBannerCard(
         return
     }
 
-    val bannerColor = when (result?.status) {
-        EvaluationStatus.WORTH_IT -> Color(0xEE1B5E20)
-        EvaluationStatus.NOT_WORTH_IT -> Color(0xEEB71C1C)
-        EvaluationStatus.UNABLE_TO_EVALUATE, null -> Color(0xEE424242)
+    val bannerColor = when {
+        !isProjectionActive -> Color(0xEE92400E)
+        result?.status == EvaluationStatus.WORTH_IT -> Color(0xEE1B5E20)
+        result?.status == EvaluationStatus.NOT_WORTH_IT -> Color(0xEEB71C1C)
+        else -> Color(0xEE424242)
     }
 
-    val bannerTitle = when (result?.status) {
-        EvaluationStatus.WORTH_IT -> "WORTH IT — ${result.app.displayName}"
-        EvaluationStatus.NOT_WORTH_IT -> "NOT WORTH IT — ${result.app.displayName}"
-        EvaluationStatus.UNABLE_TO_EVALUATE -> "UNABLE TO EVALUATE"
-        null -> "WAITING FOR OFFER"
+    val bannerTitle = when {
+        !isProjectionActive -> "SCAN PAUSED"
+        result?.status == EvaluationStatus.WORTH_IT -> "WORTH IT — ${result.app.displayName}"
+        result?.status == EvaluationStatus.NOT_WORTH_IT -> "NOT WORTH IT — ${result.app.displayName}"
+        result?.status == EvaluationStatus.UNABLE_TO_EVALUATE -> "UNABLE TO EVALUATE"
+        else -> "WAITING FOR OFFER"
     }
 
     Surface(
@@ -533,7 +598,14 @@ private fun OverlayBannerCard(
                 }
             }
 
-            if (result != null && result.status != EvaluationStatus.UNABLE_TO_EVALUATE) {
+            if (!isProjectionActive) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Screen capture paused (usually after screen lock). Tap Resume below without leaving DoorDash.",
+                    color = Color(0xFFFEF3C7),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            } else if (result != null && result.status != EvaluationStatus.UNABLE_TO_EVALUATE) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -592,19 +664,29 @@ private fun OverlayBannerCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(
-                    onClick = onManualScan,
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF))
-                ) {
-                    Text("Scan Now", color = Color.White)
-                }
-                Button(
-                    onClick = onToggleAutoScan,
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF))
-                ) {
-                    Text(if (autoScanEnabled) "Auto: ON" else "Auto: OFF", color = Color.White)
+                if (!isProjectionActive) {
+                    Button(
+                        onClick = onResumeCapture,
+                        modifier = Modifier.weight(2f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0x55FFFFFF))
+                    ) {
+                        Text("Resume Scan", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    Button(
+                        onClick = onManualScan,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF))
+                    ) {
+                        Text("Scan Now", color = Color.White)
+                    }
+                    Button(
+                        onClick = onToggleAutoScan,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF))
+                    ) {
+                        Text(if (autoScanEnabled) "Auto: ON" else "Auto: OFF", color = Color.White)
+                    }
                 }
                 Button(
                     onClick = onStopService,
