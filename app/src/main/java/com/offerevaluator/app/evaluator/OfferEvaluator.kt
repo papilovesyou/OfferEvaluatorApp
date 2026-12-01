@@ -106,9 +106,9 @@ class OfferEvaluator {
             )
         }
 
-        return when (detectedApp) {
-            RideshareApp.DOORDASH -> evaluateDoorDash(normalizedText, preview)
-            RideshareApp.UBER -> evaluateUberBlack(normalizedText, preview)
+   return when (detectedApp) {
+            RideshareApp.DOORDASH -> evaluateDoorDash(normalizedText, preview, thresholds)
+            RideshareApp.UBER -> evaluateUberBlack(normalizedText, preview, thresholds)
             RideshareApp.UNKNOWN -> unableToEvaluate(RideshareApp.UNKNOWN, "Unknown application.", ocrPreview = preview)
         }
     }
