@@ -1,7 +1,7 @@
 package com.offerevaluator.app
 
-import android.app.Activity
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -23,12 +23,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,12 +42,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.offerevaluator.app.evaluator.EvaluationStatus
 import com.offerevaluator.app.evaluator.OfferEvaluator
 import com.offerevaluator.app.evaluator.OfferResult
+import com.offerevaluator.app.evaluator.OfferThresholds
+import com.offerevaluator.app.evaluator.ThresholdStore
 import com.offerevaluator.app.overlay.OfferOverlayService
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,6 +68,13 @@ class MainActivity : ComponentActivity() {
 private fun OfferEvaluatorMainScreen() {
     val context = LocalContext.current
     val evaluator = remember { OfferEvaluator() }
+
+    var savedThresholds by remember { mutableStateOf(ThresholdStore.load(context)) }
+    var ddMileText by remember { mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerMile)) }
+    var ddHourText by remember { mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerHour)) }
+    var uberMileText by remember { mutableStateOf(formatDecimal(savedThresholds.uberMinPerMile)) }
+    var uberHourText by remember { mutableStateOf(formatDecimal(savedThresholds.uberMinPerHour)) }
+    var thresholdStatusMsg by remember { mutableStateOf<String?>(null) }
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasNotificationPermission by remember {
@@ -117,9 +130,9 @@ private fun OfferEvaluatorMainScreen() {
             )
 
             Text(
-                text = "Thresholds:\n" +
-                    "• DoorDash: ≥ $1.50/mi AND ≥ $22.00/hr\n" +
-                    "• Uber Black: ≥ $2.50/mi AND ≥ $45.00/hr",
+                text = "Active Thresholds:\n" +
+                    "• DoorDash: ≥ $${formatDecimal(savedThresholds.doorDashMinPerMile)}/mi AND ≥ $${formatDecimal(savedThresholds.doorDashMinPerHour)}/hr\n" +
+                    "• Uber Black: ≥ $${formatDecimal(savedThresholds.uberMinPerMile)}/mi AND ≥ $${formatDecimal(savedThresholds.uberMinPerHour)}/hr",
                 style = MaterialTheme.typography.bodyMedium
             )
 
@@ -188,9 +201,112 @@ private fun OfferEvaluatorMainScreen() {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("2. Your Thresholds ($/Mile & $/Hour)", fontWeight = FontWeight.Bold)
+
+                    Text("DoorDash Minimums", style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = ddMileText,
+                            onValueChange = { ddMileText = it },
+                            label = { Text("Min $/Mile") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = ddHourText,
+                            onValueChange = { ddHourText = it },
+                            label = { Text("Min $/Hour") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Text("Uber Black Minimums", style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = uberMileText,
+                            onValueChange = { uberMileText = it },
+                            label = { Text("Min $/Mile") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = uberHourText,
+                            onValueChange = { uberHourText = it },
+                            label = { Text("Min $/Hour") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val ddMi = ddMileText.toDoubleOrNull()
+                                val ddHr = ddHourText.toDoubleOrNull()
+                                val ubMi = uberMileText.toDoubleOrNull()
+                                val ubHr = uberHourText.toDoubleOrNull()
+                                if (ddMi != null && ddHr != null && ubMi != null && ubHr != null &&
+                                    ddMi > 0 && ddHr > 0 && ubMi > 0 && ubHr > 0
+                                ) {
+                                    val updated = OfferThresholds(ddMi, ddHr, ubMi, ubHr)
+                                    ThresholdStore.save(context, updated)
+                                    savedThresholds = updated
+                                    thresholdStatusMsg = "Thresholds saved ✓ (takes effect immediately)"
+                                } else {
+                                    thresholdStatusMsg = "Please enter valid numbers greater than 0."
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Save Thresholds")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val defaults = ThresholdStore.reset(context)
+                                savedThresholds = defaults
+                                ddMileText = formatDecimal(defaults.doorDashMinPerMile)
+                                ddHourText = formatDecimal(defaults.doorDashMinPerHour)
+                                uberMileText = formatDecimal(defaults.uberMinPerMile)
+                                uberHourText = formatDecimal(defaults.uberMinPerHour)
+                                thresholdStatusMsg = "Reset to defaults ✓"
+                            }
+                        ) {
+                            Text("Reset")
+                        }
+                    }
+
+                    thresholdStatusMsg?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("2. Local OCR Evaluator Self-Test", fontWeight = FontWeight.Bold)
+                    Text("3. Local OCR Evaluator Self-Test", fontWeight = FontWeight.Bold)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -206,7 +322,8 @@ private fun OfferEvaluatorMainScreen() {
                                     6.2 mi
                                     24 min
                                     Accept
-                                    """.trimIndent()
+                                    """.trimIndent(),
+                                    savedThresholds
                                 )
                             },
                             modifier = Modifier.weight(1f)
@@ -223,7 +340,8 @@ private fun OfferEvaluatorMainScreen() {
                                     Pickup: 6 min (2.1 mi)
                                     Trip: 28 min (12.4 mi)
                                     Dropoff: Downtown Airport
-                                    """.trimIndent()
+                                    """.trimIndent(),
+                                    savedThresholds
                                 )
                             },
                             modifier = Modifier.weight(1f)
@@ -271,3 +389,5 @@ private fun OfferEvaluatorMainScreen() {
         }
     }
 }
+
+private fun formatDecimal(value: Double): String = String.format(Locale.US, "%.2f", value)
