@@ -1,0 +1,63 @@
+package com.offerevaluator.app.evaluator
+
+import android.content.Context
+import java.util.Locale
+
+data class OfferThresholds(
+    val doorDashMinPerMile: Double = OfferEvaluator.DOORDASH_MIN_DOLLARS_PER_MILE,
+    val doorDashMinPerHour: Double = OfferEvaluator.DOORDASH_MIN_DOLLARS_PER_HOUR,
+    val uberMinPerMile: Double = OfferEvaluator.UBER_MIN_DOLLARS_PER_MILE,
+    val uberMinPerHour: Double = OfferEvaluator.UBER_MIN_DOLLARS_PER_HOUR
+) {
+    fun summaryText(): String = String.format(
+        Locale.US,
+        "DoorDash: ≥ $%.2f/mi, $%.2f/hr\nUber Black: ≥ $%.2f/mi, $%.2f/hr",
+        doorDashMinPerMile,
+        doorDashMinPerHour,
+        uberMinPerMile,
+        uberMinPerHour
+    )
+}
+
+object ThresholdStore {
+    private const val PREFS_NAME = "offer_thresholds_prefs"
+    private const val KEY_DD_MILE = "dd_min_per_mile"
+    private const val KEY_DD_HOUR = "dd_min_per_hour"
+    private const val KEY_UBER_MILE = "uber_min_per_mile"
+    private const val KEY_UBER_HOUR = "uber_min_per_hour"
+
+    fun load(context: Context): OfferThresholds {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val ddMile = prefs.getString(KEY_DD_MILE, null)?.toDoubleOrNull()
+            ?: OfferEvaluator.DOORDASH_MIN_DOLLARS_PER_MILE
+        val ddHour = prefs.getString(KEY_DD_HOUR, null)?.toDoubleOrNull()
+            ?: OfferEvaluator.DOORDASH_MIN_DOLLARS_PER_HOUR
+        val uberMile = prefs.getString(KEY_UBER_MILE, null)?.toDoubleOrNull()
+            ?: OfferEvaluator.UBER_MIN_DOLLARS_PER_MILE
+        val uberHour = prefs.getString(KEY_UBER_HOUR, null)?.toDoubleOrNull()
+            ?: OfferEvaluator.UBER_MIN_DOLLARS_PER_HOUR
+
+        return OfferThresholds(
+            doorDashMinPerMile = ddMile,
+            doorDashMinPerHour = ddHour,
+            uberMinPerMile = uberMile,
+            uberMinPerHour = uberHour
+        )
+    }
+
+    fun save(context: Context, thresholds: OfferThresholds) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DD_MILE, thresholds.doorDashMinPerMile.toString())
+            .putString(KEY_DD_HOUR, thresholds.doorDashMinPerHour.toString())
+            .putString(KEY_UBER_MILE, thresholds.uberMinPerMile.toString())
+            .putString(KEY_UBER_HOUR, thresholds.uberMinPerHour.toString())
+            .apply()
+    }
+
+    fun reset(context: Context): OfferThresholds {
+        val defaults = OfferThresholds()
+        save(context, defaults)
+        return defaults
+    }
+}
