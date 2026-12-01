@@ -193,7 +193,11 @@ class OfferEvaluator {
         return keywords.count { keyword -> containsWord(text, keyword) }
     }
 
-    private fun evaluateDoorDash(text: String, preview: String): OfferResult {
+ private fun evaluateDoorDash(
+        text: String,
+        preview: String,
+        thresholds: OfferThresholds
+    ): OfferResult {
         val lines = nonEmptyLines(text)
         val payout = extractMainPayout(lines, allowOcrFallback = true)
             ?: return unableToEvaluate(
