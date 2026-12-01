@@ -26,7 +26,8 @@ data class OfferResult(
     val failedThresholds: List<String> = emptyList(),
     val errorMessage: String? = null,
     val timeWasEstimated: Boolean = false,
-    val offerSignature: String? = null
+    val offerSignature: String? = null,
+    val ocrPreview: String? = null
 ) {
     fun formattedPayout(): String = payout?.let { String.format(Locale.US, "$%.2f", it) } ?: "--"
     fun formattedMiles(): String = totalMiles?.let { String.format(Locale.US, "%.2f mi", it) } ?: "--"
