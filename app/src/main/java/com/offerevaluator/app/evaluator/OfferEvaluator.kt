@@ -83,7 +83,10 @@ class OfferEvaluator {
     /**
      * Evaluates raw OCR text obtained from Google ML Kit's `Text.text`.
      */
-    fun evaluate(rawOcrText: String?): OfferResult {
+    fun evaluate(
+        rawOcrText: String?,
+        thresholds: OfferThresholds = OfferThresholds()
+    ): OfferResult {
         if (rawOcrText.isNullOrBlank()) {
             return unableToEvaluate(
                 app = RideshareApp.UNKNOWN,
