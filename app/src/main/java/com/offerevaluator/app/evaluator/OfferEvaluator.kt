@@ -274,7 +274,11 @@ class OfferEvaluator {
         )
     }
 
-    private fun evaluateUberBlack(text: String, preview: String): OfferResult {
+   private fun evaluateUberBlack(
+        text: String,
+        preview: String,
+        thresholds: OfferThresholds
+    ): OfferResult {
         val lines = nonEmptyLines(text)
         val payout = extractMainPayout(lines, allowOcrFallback = false)
             ?: return unableToEvaluate(
