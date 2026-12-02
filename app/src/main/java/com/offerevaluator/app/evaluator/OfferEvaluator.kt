@@ -397,9 +397,26 @@ class OfferEvaluator {
     private fun extractPrimaryDistance(lines: List<String>): Double? =
         extractPrimaryDistanceInfo(lines)?.first
 
-    private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolean>? {
+private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolean>? {
+        // Pass 1: Prefer DoorDash offer lines ("2 stops (3.7 mi) • 16 min", "3.8 mi • 13 min")
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
+            if (STATUS_BAR_CLOCK_PREFIX.containsMatchIn(line)) continue
+            if (!DOORDASH_DISTANCE_LINE_HINT.containsMatchIn(line)) continue
+
+            val match = DISTANCE_REGEX.find(line) ?: continue
+            val token = match.groupValues[1]
+            val value = token.toDoubleOrNull()
+            if (value != null && value > 0.0) {
+                return value to token.contains(".")
+            }
+        }
+
+        // Pass 2: Fallback to first distance not on a status-bar clock line
+        for (line in lines) {
+            if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
+            if (STATUS_BAR_CLOCK_PREFIX.containsMatchIn(line)) continue
+
             val match = DISTANCE_REGEX.find(line) ?: continue
             val token = match.groupValues[1]
             val value = token.toDoubleOrNull()
@@ -409,7 +426,6 @@ class OfferEvaluator {
         }
         return null
     }
-
     private fun fixDroppedDistanceDecimal(
         miles: Double,
         hadDecimal: Boolean,
