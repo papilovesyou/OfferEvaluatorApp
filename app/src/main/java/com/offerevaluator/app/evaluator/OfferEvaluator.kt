@@ -55,6 +55,12 @@ class OfferEvaluator {
         // Matches X.X mi, X mi, X.X miles
         private val DISTANCE_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mi|miles?)\b""", RegexOption.IGNORE_CASE)
 
+        private val STATUS_BAR_CLOCK_PREFIX = Regex("""^\d{1,2}:\d{2}\b""")
+        private val DOORDASH_DISTANCE_LINE_HINT = Regex(
+            """(stops?\b|\(\s*\d+(?:\.\d+)?\s*mi|\bmins?\b|\bhrs?\b|[•·])""",
+            RegexOption.IGNORE_CASE
+        )
+
         // Matches "1 hr 8 min", "2 hrs", "1 hour 20 mins"
         private val HOURS_MINUTES_REGEX = Regex(
             """(\d+(?:\.\d+)?)\s*(?:hrs?|hours?)(?:\s*(\d+(?:\.\d+)?)\s*(?:mins?|minutes?))?""",
