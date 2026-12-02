@@ -453,6 +453,8 @@ class OfferOverlayService : Service() {
 
         val canvas = Canvas(bitmap)
         val paint = Paint().apply {
+            // Mask the top status bar (clock & navigation pills like "0.3 mi")
+        canvas.drawRect(0f, 0f, bitmap.width.toFloat(), bitmap.height * 0.038f, paint)
             color = android.graphics.Color.BLACK
             style = Paint.Style.FILL
         }
