@@ -33,11 +33,12 @@ class OfferEvaluator {
             "UberBlack"
         )
 
-   // Matches "9 min (1.5 mi)", "1 hr 35 min (38.0 mi)", or "1 hr (45.0 mi)"
+        // Matches "9 min (1.5 mi)", "1 hr 35 min (38.0 mi)", or "1 hr (45.0 mi)"
         private val UBER_MIN_MI_PAIR_REGEX = Regex(
-            """(?:(\d+(?:\.\d+)?)\s*(?:hrs?|hours?)\s*(?:(\d+(?:\.\d+)?)\s*(?:mins?|minutes?)\s*)?|(\d+(?:\.\d+)?)\s*(?:mins?|minutes?)\s*)\(\s*(\d+(?:\.\d+)?)\s*mi(?:les?)?\s*\)""",
+            """(?:(\d+(?:\.\d+)?)\s*(?:hrs?\.?|hours?)\s*(?:(\d+(?:\.\d+)?)\s*(?:mins?\.?|minutes?)\s*)?|(\d+(?:\.\d+)?)\s*(?:mins?\.?|minutes?)\s*)\(\s*(\d+(?:\.\d+)?)\s*mi(?:les?)?\s*\)""",
             RegexOption.IGNORE_CASE
         )
+
         private val UBER_SUMMARY_BULLET_REGEX = Regex("""[•·]""")
 
         // Matches $X.XX, $X, $ 14.50, or $1,200.50
@@ -61,14 +62,14 @@ class OfferEvaluator {
             RegexOption.IGNORE_CASE
         )
 
-        // Matches "1 hr 8 min", "2 hrs", "1 hour 20 mins"
+        // Matches "1 hr 8 min", "2 hrs", "1 hour 20 mins", "1 hr. 35 min"
         private val HOURS_MINUTES_REGEX = Regex(
-            """(\d+(?:\.\d+)?)\s*(?:hrs?|hours?)(?:\s*(\d+(?:\.\d+)?)\s*(?:mins?|minutes?))?""",
+            """(\d+(?:\.\d+)?)\s*(?:hrs?\.?|hours?)(?:\s*(\d+(?:\.\d+)?)\s*(?:mins?\.?|minutes?))?""",
             RegexOption.IGNORE_CASE
         )
 
         // Matches X min, X mins, X minutes
-        private val TIME_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mins?|minutes?)\b""", RegexOption.IGNORE_CASE)
+        private val TIME_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mins?\.?|minutes?)\b""", RegexOption.IGNORE_CASE)
 
         private val SUPPLEMENTAL_DOLLAR_CONTEXT = Regex(
             """(\+\s*\$|peak\s*pay|bonus|promo|extra\s*pay|base\s*pay|/mi\b|/hr\b|per\s*mile|surge)""",
@@ -299,7 +300,14 @@ class OfferEvaluator {
             )
 
         val totalMiles = tripSegments.pickupMiles + tripSegments.tripMiles
-        val totalMinutes = tripSegments.pickupMinutes + tripSegments.tripMinutes
+        var totalMinutes = tripSegments.pickupMinutes + tripSegments.tripMinutes
+
+        // Cross-check against Uber's top summary line ("1 hr 44 min • 39.5 mi") in case OCR dropped "1 hr" on a segment
+        extractUberSummaryLine(lines)?.let { (summaryMin, summaryMi) ->
+            if (abs(summaryMi - totalMiles) <= 1.5 && summaryMin > totalMinutes + 5.0) {
+                totalMinutes = summaryMin
+            }
+        }
 
         if (totalMiles <= 0.0 || totalMinutes <= 0.0) {
             return unableToEvaluate(
@@ -347,10 +355,6 @@ class OfferEvaluator {
         )
     }
 
-    /**
-     * Parses dollar amounts and restores OCR-dropped decimals on 3-4 digit integers
-     * (e.g. "$715" -> "$7.15", "$1250" -> "$12.50") since offer payouts always display cents.
-     */
     private fun parseDollarToken(rawDigits: String): Double? {
         val cleaned = rawDigits.replace(",", "")
         val parsed = cleaned.toDoubleOrNull() ?: return null
@@ -397,8 +401,7 @@ class OfferEvaluator {
     private fun extractPrimaryDistance(lines: List<String>): Double? =
         extractPrimaryDistanceInfo(lines)?.first
 
-private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolean>? {
-        // Pass 1: Prefer DoorDash offer lines ("2 stops (3.7 mi) • 16 min", "3.8 mi • 13 min")
+    private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolean>? {
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
             if (STATUS_BAR_CLOCK_PREFIX.containsMatchIn(line)) continue
@@ -412,7 +415,6 @@ private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolea
             }
         }
 
-        // Pass 2: Fallback to first distance not on a status-bar clock line
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
             if (STATUS_BAR_CLOCK_PREFIX.containsMatchIn(line)) continue
@@ -426,6 +428,7 @@ private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolea
         }
         return null
     }
+
     private fun fixDroppedDistanceDecimal(
         miles: Double,
         hadDecimal: Boolean,
@@ -456,6 +459,25 @@ private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolea
         return null
     }
 
+    private fun extractUberSummaryLine(lines: List<String>): Pair<Double, Double>? {
+        for (line in lines) {
+            if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
+            val looksLikeSummary = UBER_SUMMARY_BULLET_REGEX.containsMatchIn(line) ||
+                (!line.contains("(") && !PICKUP_CONTEXT.containsMatchIn(line) && !TRIP_CONTEXT.containsMatchIn(line))
+            if (!looksLikeSummary) continue
+
+            val time = extractMinutesFromLine(line) ?: continue
+            val distMatch = DISTANCE_REGEX.find(line) ?: continue
+            val distToken = distMatch.groupValues[1]
+            val rawDist = distToken.toDoubleOrNull() ?: continue
+            val dist = fixDroppedDistanceDecimal(rawDist, distToken.contains("."), time)
+            if (time > 0.0 && dist > 0.0) {
+                return time to dist
+            }
+        }
+        return null
+    }
+
     private data class UberSegments(
         val pickupMiles: Double,
         val pickupMinutes: Double,
@@ -475,7 +497,7 @@ private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolea
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
 
-    UBER_MIN_MI_PAIR_REGEX.find(line)?.let { segMatch ->
+            UBER_MIN_MI_PAIR_REGEX.find(line)?.let { segMatch ->
                 val hrs = segMatch.groupValues[1].toDoubleOrNull() ?: 0.0
                 val hrMins = segMatch.groupValues[2].toDoubleOrNull() ?: 0.0
                 val onlyMins = segMatch.groupValues[3].toDoubleOrNull() ?: 0.0
@@ -552,6 +574,14 @@ private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolea
             .replace("\r\n", "\n")
             .replace('\u00A0', ' ')
             .replace(Regex("""\$\s+"""), "$")
+            .replace(Regex("""(?m)(?:^|\s)[lI|]\s*(hrs?\.?|hours?)\b""", RegexOption.IGNORE_CASE)) { m ->
+                val prefix = if (m.value.first().isWhitespace()) m.value.first().toString() else ""
+                "${prefix}1 ${m.groupValues[1]}"
+            }
+            .replace(
+                Regex("""(\d+\s*(?:hrs?\.?|hours?))\s*\n\s*(\d+\s*(?:mins?\.?|minutes?))""", RegexOption.IGNORE_CASE),
+                "$1 $2"
+            )
             .replace(Regex("""[ \t]+"""), " ")
             .trim()
     }
