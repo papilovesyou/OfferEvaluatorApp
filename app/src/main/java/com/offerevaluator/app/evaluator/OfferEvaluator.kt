@@ -33,11 +33,11 @@ class OfferEvaluator {
             "UberBlack"
         )
 
+   // Matches "9 min (1.5 mi)", "1 hr 35 min (38.0 mi)", or "1 hr (45.0 mi)"
         private val UBER_MIN_MI_PAIR_REGEX = Regex(
-            """(\d+(?:\.\d+)?)\s*mins?\s*\(\s*(\d+(?:\.\d+)?)\s*mi(?:les?)?\s*\)""",
+            """(?:(\d+(?:\.\d+)?)\s*(?:hrs?|hours?)\s*(?:(\d+(?:\.\d+)?)\s*(?:mins?|minutes?)\s*)?|(\d+(?:\.\d+)?)\s*(?:mins?|minutes?)\s*)\(\s*(\d+(?:\.\d+)?)\s*mi(?:les?)?\s*\)""",
             RegexOption.IGNORE_CASE
         )
-
         private val UBER_SUMMARY_BULLET_REGEX = Regex("""[•·]""")
 
         // Matches $X.XX, $X, $ 14.50, or $1,200.50
