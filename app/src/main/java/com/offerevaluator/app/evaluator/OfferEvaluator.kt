@@ -27,6 +27,11 @@ class OfferEvaluator {
             "Item"
         )
 
+        private val UBER_BRAND_REGEX = Regex(
+            """\b(?:Uber\w*|Black)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
         private val UBER_BRAND_INDICATORS = listOf(
             "Uber",
             "Black",
@@ -122,7 +127,7 @@ class OfferEvaluator {
 
     fun detectApplication(text: String): RideshareApp {
         val hasDoorDashBrand = containsWord(text, "DoorDash") || containsWord(text, "Dasher")
-        val hasUberBrand = UBER_BRAND_INDICATORS.any { containsWord(text, it) }
+        val hasUberBrand = UBER_BRAND_REGEX.containsMatchIn(text)
 
         val hasInclTips = Regex("""in[cl]{2}\.?\s*tips?""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val hasCustomerDropoff = Regex("""customer\s*drop[\s-]*off""", RegexOption.IGNORE_CASE).containsMatchIn(text)
@@ -148,6 +153,7 @@ class OfferEvaluator {
             Regex("""\bdrop-off\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
 
         val uberScore = countIndicatorMatches(text, UBER_BRAND_INDICATORS) +
+            (if (hasUberBrand && countIndicatorMatches(text, UBER_BRAND_INDICATORS) == 0) 1 else 0) +
             (if (hasTrip) 1 else 0) +
             (if (hasAway) 1 else 0) +
             (if (hasUberExclusive) 1 else 0) +
@@ -302,7 +308,6 @@ class OfferEvaluator {
         val totalMiles = tripSegments.pickupMiles + tripSegments.tripMiles
         var totalMinutes = tripSegments.pickupMinutes + tripSegments.tripMinutes
 
-        // Cross-check against Uber's top summary line ("1 hr 44 min • 39.5 mi") in case OCR dropped "1 hr" on a segment
         extractUberSummaryLine(lines)?.let { (summaryMin, summaryMi) ->
             if (abs(summaryMi - totalMiles) <= 1.5 && summaryMin > totalMinutes + 5.0) {
                 totalMinutes = summaryMin
@@ -492,7 +497,6 @@ class OfferEvaluator {
         var tripMin: Double? = null
 
         val parenthesizedSegments = mutableListOf<Pair<Double, Double>>()
-        val fallbackNonSummaryLines = mutableListOf<Pair<Double, Double>>()
 
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
@@ -525,16 +529,14 @@ class OfferEvaluator {
                 if (dist != null && tripMi == null) tripMi = dist
                 if (time != null && tripMin == null) tripMin = time
             }
-
-            if (dist != null && time != null && !UBER_SUMMARY_BULLET_REGEX.containsMatchIn(line)) {
-                fallbackNonSummaryLines += time to dist
-            }
         }
 
+        // Priority 1: Explicitly labeled Pickup and Trip lines
         if (pickupMi != null && pickupMin != null && tripMi != null && tripMin != null) {
             return UberSegments(pickupMi, pickupMin, tripMi, tripMin)
         }
 
+        // Priority 2: Both parenthesized segment lines ("11 min (3.5 mi)" + "57 mins (35.2 mi)")
         if (parenthesizedSegments.size >= 2) {
             val (pMin, pMi) = parenthesizedSegments[0]
             val (tMin, tMi) = parenthesizedSegments[1]
@@ -546,23 +548,14 @@ class OfferEvaluator {
             )
         }
 
-        val segmentSource = if (
-            fallbackNonSummaryLines.size >= 3 &&
-            abs(fallbackNonSummaryLines[0].first - (fallbackNonSummaryLines[1].first + fallbackNonSummaryLines[2].first)) <= 1.5
-        ) {
-            fallbackNonSummaryLines.drop(1)
-        } else {
-            fallbackNonSummaryLines
-        }
-
-        if (segmentSource.size >= 2) {
-            val (pMin, pMi) = segmentSource[0]
-            val (tMin, tMi) = segmentSource[1]
+        // Priority 3: If one segment failed OCR, use Uber's top summary total directly ("1 hr 8 min • 38.7 mi")
+        // instead of ever adding Summary + Trip together.
+        extractUberSummaryLine(lines)?.let { (summaryMin, summaryMi) ->
             return UberSegments(
-                pickupMiles = pickupMi ?: pMi,
-                pickupMinutes = pickupMin ?: pMin,
-                tripMiles = tripMi ?: tMi,
-                tripMinutes = tripMin ?: tMin
+                pickupMiles = summaryMi,
+                pickupMinutes = summaryMin,
+                tripMiles = 0.0,
+                tripMinutes = 0.0
             )
         }
 
@@ -574,10 +567,13 @@ class OfferEvaluator {
             .replace("\r\n", "\n")
             .replace('\u00A0', ' ')
             .replace(Regex("""\$\s+"""), "$")
-            .replace(Regex("""(?m)(?:^|\s)[lI|]\s*(hrs?\.?|hours?)\b""", RegexOption.IGNORE_CASE)) { m ->
-                val prefix = if (m.value.first().isWhitespace()) m.value.first().toString() else ""
-                "${prefix}1 ${m.groupValues[1]}"
+            // Fix OCR misreading "1"/"11" as "l", "I", or "|" right before hr/min (e.g. "ll min" -> "11 min")
+            .replace(
+                Regex("""(?<![A-Za-z])([0-9]*[lI|][0-9lI|]*)\s*(?=(?:hrs?\.?|hours?|mins?\.?|minutes?)\b)""", RegexOption.IGNORE_CASE)
+            ) { m ->
+                m.groupValues[1].replace('l', '1').replace('I', '1').replace('|', '1') + " "
             }
+            // Merge "1 hr\n35 min" if ML Kit split hours and minutes across lines
             .replace(
                 Regex("""(\d+\s*(?:hrs?\.?|hours?))\s*\n\s*(\d+\s*(?:mins?\.?|minutes?))""", RegexOption.IGNORE_CASE),
                 "$1 $2"
