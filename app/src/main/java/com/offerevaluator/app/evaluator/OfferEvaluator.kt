@@ -475,11 +475,14 @@ private fun extractPrimaryDistanceInfo(lines: List<String>): Pair<Double, Boolea
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
 
-            UBER_MIN_MI_PAIR_REGEX.find(line)?.let { segMatch ->
-                val segMin = segMatch.groupValues[1].toDoubleOrNull()
-                val segMiToken = segMatch.groupValues[2]
+    UBER_MIN_MI_PAIR_REGEX.find(line)?.let { segMatch ->
+                val hrs = segMatch.groupValues[1].toDoubleOrNull() ?: 0.0
+                val hrMins = segMatch.groupValues[2].toDoubleOrNull() ?: 0.0
+                val onlyMins = segMatch.groupValues[3].toDoubleOrNull() ?: 0.0
+                val segMin = (hrs * 60.0) + hrMins + onlyMins
+                val segMiToken = segMatch.groupValues[4]
                 val rawMi = segMiToken.toDoubleOrNull()
-                if (segMin != null && rawMi != null) {
+                if (segMin > 0.0 && rawMi != null) {
                     val segMi = fixDroppedDistanceDecimal(rawMi, segMiToken.contains("."), segMin)
                     parenthesizedSegments += segMin to segMi
                 }
