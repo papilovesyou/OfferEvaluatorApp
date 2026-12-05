@@ -49,9 +49,17 @@ import com.offerevaluator.app.evaluator.EvaluationStatus
 import com.offerevaluator.app.evaluator.OfferEvaluator
 import com.offerevaluator.app.evaluator.OfferResult
 import com.offerevaluator.app.evaluator.OfferThresholds
+import com.offerevaluator.app.evaluator.RideshareApp
 import com.offerevaluator.app.evaluator.ThresholdStore
 import com.offerevaluator.app.overlay.OfferOverlayService
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.util.Locale
+
+private enum class AppScreen {
+    HOME,
+    DOORDASH_SETTINGS
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,12 +77,265 @@ private fun OfferEvaluatorMainScreen() {
     val context = LocalContext.current
     val evaluator = remember { OfferEvaluator() }
 
+    var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
     var savedThresholds by remember { mutableStateOf(ThresholdStore.load(context)) }
-    var ddMileText by remember { mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerMile)) }
-    var ddHourText by remember { mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerHour)) }
-    var uberMileText by remember { mutableStateOf(formatDecimal(savedThresholds.uberMinPerMile)) }
-    var uberHourText by remember { mutableStateOf(formatDecimal(savedThresholds.uberMinPerHour)) }
-    var thresholdStatusMsg by remember { mutableStateOf<String?>(null) }
+
+    Scaffold { paddingValues ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(paddingValues)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "DoorDash & Uber Black Offer Evaluator",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+
+            // Top screen switcher: Home vs DoorDash Settings Screen
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (currentScreen == AppScreen.HOME) {
+                    Button(
+                        onClick = { currentScreen = AppScreen.HOME },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Home")
+                    }
+                    OutlinedButton(
+                        onClick = { currentScreen = AppScreen.DOORDASH_SETTINGS },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("DoorDash Settings")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { currentScreen = AppScreen.HOME },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Home")
+                    }
+                    Button(
+                        onClick = { currentScreen = AppScreen.DOORDASH_SETTINGS },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("DoorDash Settings")
+                    }
+                }
+            }
+
+            if (currentScreen == AppScreen.DOORDASH_SETTINGS) {
+                DoorDashSettingsScreen(
+                    context = context,
+                    savedThresholds = savedThresholds,
+                    onThresholdsUpdated = { savedThresholds = it },
+                    onBackHome = { currentScreen = AppScreen.HOME }
+                )
+            } else {
+                HomeDashboardScreen(
+                    context = context,
+                    evaluator = evaluator,
+                    savedThresholds = savedThresholds,
+                    onThresholdsUpdated = { savedThresholds = it },
+                    onOpenDoorDashSettings = { currentScreen = AppScreen.DOORDASH_SETTINGS }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DoorDashSettingsScreen(
+    context: Context,
+    savedThresholds: OfferThresholds,
+    onThresholdsUpdated: (OfferThresholds) -> Unit,
+    onBackHome: () -> Unit
+) {
+    var minPayoutText by remember(savedThresholds) {
+        mutableStateOf(formatDecimal(savedThresholds.doorDashMinOfferPayout))
+    }
+    var ddMileText by remember(savedThresholds) {
+        mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerMile))
+    }
+    var ddHourText by remember(savedThresholds) {
+        mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerHour))
+    }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    val previewPayout = parseCurrencyInput(minPayoutText) ?: savedThresholds.doorDashMinOfferPayout
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "DoorDash Settings",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+
+            Text(
+                text = "Minimum Offer Payout (per order)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            OutlinedTextField(
+                value = minPayoutText,
+                onValueChange = { minPayoutText = it },
+                label = { Text("DoorDash Minimum Offer Payout ($)") },
+                placeholder = { Text("8.00") },
+                supportingText = {
+                    Text("Default: $8.00 • Supports cents (e.g. 8.50)")
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Stacked / Multiple Order Minimums:",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text("• 1 order: ≥ $${formatDecimal(previewPayout)}")
+                    Text("• 2 orders combined: ≥ $${formatDecimal(previewPayout * 2)}")
+                    Text("• 3 orders combined: ≥ $${formatDecimal(previewPayout * 3)}")
+                    Text(
+                        text = "Any offer below its combined minimum will display NOT WORTH IT.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+
+            Text(
+                text = "DoorDash Rate Thresholds",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = ddMileText,
+                    onValueChange = { ddMileText = it },
+                    label = { Text("Min $/Mile") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = ddHourText,
+                    onValueChange = { ddHourText = it },
+                    label = { Text("Min $/Hour") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        val minPay = parseCurrencyInput(minPayoutText)
+                        val ddMi = parseCurrencyInput(ddMileText)
+                        val ddHr = parseCurrencyInput(ddHourText)
+                        if (minPay != null && ddMi != null && ddHr != null &&
+                            minPay >= 0.0 && ddMi > 0.0 && ddHr > 0.0
+                        ) {
+                            val updated = savedThresholds.copy(
+                                doorDashMinOfferPayout = minPay,
+                                doorDashMinPerMile = ddMi,
+                                doorDashMinPerHour = ddHr
+                            )
+                            ThresholdStore.save(context, updated)
+                            onThresholdsUpdated(updated)
+                            minPayoutText = formatDecimal(minPay)
+                            ddMileText = formatDecimal(ddMi)
+                            ddHourText = formatDecimal(ddHr)
+                            statusMessage = "DoorDash settings saved ✓ (active immediately)"
+                        } else {
+                            statusMessage = "Please enter valid dollar-and-cent values."
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Save DoorDash Settings")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        val updated = savedThresholds.copy(
+                            doorDashMinOfferPayout = OfferEvaluator.DOORDASH_MIN_OFFER_PAYOUT,
+                            doorDashMinPerMile = OfferEvaluator.DOORDASH_MIN_DOLLARS_PER_MILE,
+                            doorDashMinPerHour = OfferEvaluator.DOORDASH_MIN_DOLLARS_PER_HOUR
+                        )
+                        ThresholdStore.save(context, updated)
+                        onThresholdsUpdated(updated)
+                        minPayoutText = formatDecimal(updated.doorDashMinOfferPayout)
+                        ddMileText = formatDecimal(updated.doorDashMinPerMile)
+                        ddHourText = formatDecimal(updated.doorDashMinPerHour)
+                        statusMessage = "DoorDash reset to defaults ($8.00 / $1.50 / $22.00) ✓"
+                    }
+                ) {
+                    Text("Reset")
+                }
+            }
+
+            statusMessage?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            OutlinedButton(
+                onClick = onBackHome,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Back to Home")
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeDashboardScreen(
+    context: Context,
+    evaluator: OfferEvaluator,
+    savedThresholds: OfferThresholds,
+    onThresholdsUpdated: (OfferThresholds) -> Unit,
+    onOpenDoorDashSettings: () -> Unit
+) {
+    var uberMileText by remember(savedThresholds) {
+        mutableStateOf(formatDecimal(savedThresholds.uberMinPerMile))
+    }
+    var uberHourText by remember(savedThresholds) {
+        mutableStateOf(formatDecimal(savedThresholds.uberMinPerHour))
+    }
+    var uberStatusMsg by remember { mutableStateOf<String?>(null) }
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasNotificationPermission by remember {
@@ -114,280 +375,272 @@ private fun OfferEvaluatorMainScreen() {
         }
     }
 
-    Scaffold { paddingValues ->
+    Text(
+        text = "Active Rules:\n" +
+            "• DoorDash: ≥ $${formatDecimal(savedThresholds.doorDashMinOfferPayout)}/order (2× = $${formatDecimal(savedThresholds.doorDashMinOfferPayout * 2)}) • ≥ $${formatDecimal(savedThresholds.doorDashMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.doorDashMinPerHour)}/hr\n" +
+            "• Uber Black: ≥ $${formatDecimal(savedThresholds.uberMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.uberMinPerHour)}/hr",
+        style = MaterialTheme.typography.bodyMedium
+    )
+
+    Card(modifier = Modifier.fillMaxWidth()) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(paddingValues)
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "DoorDash & Uber Black Offer Evaluator",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold
-            )
+            Text("1. Permissions & Overlay", fontWeight = FontWeight.Bold)
 
-            Text(
-                text = "Active Thresholds:\n" +
-                    "• DoorDash: ≥ $${formatDecimal(savedThresholds.doorDashMinPerMile)}/mi AND ≥ $${formatDecimal(savedThresholds.doorDashMinPerHour)}/hr\n" +
-                    "• Uber Black: ≥ $${formatDecimal(savedThresholds.uberMinPerMile)}/mi AND ≥ $${formatDecimal(savedThresholds.uberMinPerHour)}/hr",
-                style = MaterialTheme.typography.bodyMedium
-            )
+            Button(
+                onClick = {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                    overlayPermissionLauncher.launch(intent)
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    if (hasOverlayPermission) {
+                        "Overlay Permission Granted ✓"
+                    } else {
+                        "Grant Floating Overlay Permission"
+                    }
+                )
+            }
 
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
+                Button(
+                    onClick = {
+                        notificationPermissionLauncher.launch(
+                            Manifest.permission.POST_NOTIFICATIONS
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("1. Permissions", fontWeight = FontWeight.Bold)
+                    Text("Grant Notification Permission")
+                }
+            }
 
-                    Button(
-                        onClick = {
-                            val intent = Intent(
-                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                Uri.parse("package:${context.packageName}")
+            Button(
+                onClick = {
+                    val projectionManager =
+                        context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+                },
+                enabled = hasOverlayPermission && hasNotificationPermission,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Start Floating Overlay & Auto-Scan")
+            }
+
+            OutlinedButton(
+                onClick = {
+                    context.stopService(Intent(context, OfferOverlayService::class.java))
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Stop Overlay Service")
+            }
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("2. Thresholds", fontWeight = FontWeight.Bold)
+
+            OutlinedButton(
+                onClick = onOpenDoorDashSettings,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Configure DoorDash Settings (Min $${formatDecimal(savedThresholds.doorDashMinOfferPayout)}/order) →")
+            }
+
+            Text("Uber Black Minimums", style = MaterialTheme.typography.labelLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = uberMileText,
+                    onValueChange = { uberMileText = it },
+                    label = { Text("Min $/Mile") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = uberHourText,
+                    onValueChange = { uberHourText = it },
+                    label = { Text("Min $/Hour") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        val ubMi = parseCurrencyInput(uberMileText)
+                        val ubHr = parseCurrencyInput(uberHourText)
+                        if (ubMi != null && ubHr != null && ubMi > 0.0 && ubHr > 0.0) {
+                            val updated = savedThresholds.copy(
+                                uberMinPerMile = ubMi,
+                                uberMinPerHour = ubHr
                             )
-                            overlayPermissionLauncher.launch(intent)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            if (hasOverlayPermission) {
-                                "Overlay Permission Granted ✓"
-                            } else {
-                                "Grant Floating Overlay Permission"
-                            }
-                        )
-                    }
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
-                        Button(
-                            onClick = {
-                                notificationPermissionLauncher.launch(
-                                    Manifest.permission.POST_NOTIFICATIONS
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Grant Notification Permission")
+                            ThresholdStore.save(context, updated)
+                            onThresholdsUpdated(updated)
+                            uberMileText = formatDecimal(ubMi)
+                            uberHourText = formatDecimal(ubHr)
+                            uberStatusMsg = "Uber Black thresholds saved ✓"
+                        } else {
+                            uberStatusMsg = "Please enter valid numbers greater than 0."
                         }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Save Uber Black")
+                }
+                OutlinedButton(
+                    onClick = {
+                        val defaults = ThresholdStore.reset(context)
+                        onThresholdsUpdated(defaults)
+                        uberMileText = formatDecimal(defaults.uberMinPerMile)
+                        uberHourText = formatDecimal(defaults.uberMinPerHour)
+                        uberStatusMsg = "All thresholds reset to defaults ✓"
                     }
-
-                    Button(
-                        onClick = {
-                            val projectionManager =
-                                context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                            mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
-                        },
-                        enabled = hasOverlayPermission && hasNotificationPermission,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Start Floating Overlay & Auto-Scan")
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            context.stopService(Intent(context, OfferOverlayService::class.java))
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Stop Overlay Service")
-                    }
+                ) {
+                    Text("Reset All")
                 }
             }
 
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+            uberStatusMsg?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("3. Local OCR Evaluator Self-Test", fontWeight = FontWeight.Bold)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        sampleResult = evaluator.evaluate(
+                            """
+                            DoorDash
+                            $7.50 incl. tips
+                            2 stops (3.5 mi) • 15 min
+                            Customer dropoff
+                            Accept
+                            """.trimIndent(),
+                            savedThresholds
+                        )
+                    },
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Text("2. Your Thresholds ($/Mile & $/Hour)", fontWeight = FontWeight.Bold)
+                    Text("1 Order ($7.50)")
+                }
 
-                    Text("DoorDash Minimums", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = ddMileText,
-                            onValueChange = { ddMileText = it },
-                            label = { Text("Min $/Mile") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
+                OutlinedButton(
+                    onClick = {
+                        sampleResult = evaluator.evaluate(
+                            """
+                            DoorDash
+                            $14.50 incl. tips
+                            4 stops (6.0 mi) • 25 min
+                            Multiple dropoffs (2 stops)
+                            Accept
+                            """.trimIndent(),
+                            savedThresholds
                         )
-                        OutlinedTextField(
-                            value = ddHourText,
-                            onValueChange = { ddHourText = it },
-                            label = { Text("Min $/Hour") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Text("Uber Black Minimums", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = uberMileText,
-                            onValueChange = { uberMileText = it },
-                            label = { Text("Min $/Mile") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = uberHourText,
-                            onValueChange = { uberHourText = it },
-                            label = { Text("Min $/Hour") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                val ddMi = ddMileText.toDoubleOrNull()
-                                val ddHr = ddHourText.toDoubleOrNull()
-                                val ubMi = uberMileText.toDoubleOrNull()
-                                val ubHr = uberHourText.toDoubleOrNull()
-                                if (ddMi != null && ddHr != null && ubMi != null && ubHr != null &&
-                                    ddMi > 0 && ddHr > 0 && ubMi > 0 && ubHr > 0
-                                ) {
-                                    val updated = OfferThresholds(ddMi, ddHr, ubMi, ubHr)
-                                    ThresholdStore.save(context, updated)
-                                    savedThresholds = updated
-                                    thresholdStatusMsg = "Thresholds saved ✓ (takes effect immediately)"
-                                } else {
-                                    thresholdStatusMsg = "Please enter valid numbers greater than 0."
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Save Thresholds")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val defaults = ThresholdStore.reset(context)
-                                savedThresholds = defaults
-                                ddMileText = formatDecimal(defaults.doorDashMinPerMile)
-                                ddHourText = formatDecimal(defaults.doorDashMinPerHour)
-                                uberMileText = formatDecimal(defaults.uberMinPerMile)
-                                uberHourText = formatDecimal(defaults.uberMinPerHour)
-                                thresholdStatusMsg = "Reset to defaults ✓"
-                            }
-                        ) {
-                            Text("Reset")
-                        }
-                    }
-
-                    thresholdStatusMsg?.let { msg ->
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("2 Orders ($14.50)")
                 }
             }
 
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            OutlinedButton(
+                onClick = {
+                    sampleResult = evaluator.evaluate(
+                        """
+                        Uber Black
+                        $42.00
+                        Pickup: 6 min (2.1 mi)
+                        Trip: 28 min (12.4 mi)
+                        Dropoff: Downtown Airport
+                        """.trimIndent(),
+                        savedThresholds
+                    )
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Test Uber Black ($42.00)")
+            }
+
+            sampleResult?.let { res ->
+                Spacer(modifier = Modifier.height(4.dp))
+                val bg = when (res.status) {
+                    EvaluationStatus.WORTH_IT -> Color(0xFF1B5E20)
+                    EvaluationStatus.NOT_WORTH_IT -> Color(0xFFB71C1C)
+                    EvaluationStatus.UNABLE_TO_EVALUATE -> Color(0xFF424242)
+                }
+                val titleSuffix = if (res.app == RideshareApp.DOORDASH && res.orderCount > 1) {
+                    " (${res.orderCount} orders)"
+                } else ""
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = bg),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("3. Local OCR Evaluator Self-Test", fontWeight = FontWeight.Bold)
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                sampleResult = evaluator.evaluate(
-                                    """
-                                    DoorDash
-                                    $14.50
-                                    Delivery • 2 items
-                                    6.2 mi
-                                    24 min
-                                    Accept
-                                    """.trimIndent(),
-                                    savedThresholds
-                                )
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Test DoorDash")
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "${res.status} (${res.app.displayName}$titleSuffix)",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "${res.formattedPayout()} • ${res.formattedMiles()} • ${res.formattedMinutes()}",
+                            color = Color.White
+                        )
+                        Text(
+                            text = "${res.formattedDollarsPerMile()} | ${res.formattedDollarsPerHour()}",
+                            color = Color.White
+                        )
+                        res.failedThresholds.forEach {
+                            Text("• $it", color = Color(0xFFFFCDD2))
                         }
-
-                        OutlinedButton(
-                            onClick = {
-                                sampleResult = evaluator.evaluate(
-                                    """
-                                    Uber Black
-                                    $42.00
-                                    Pickup: 6 min (2.1 mi)
-                                    Trip: 28 min (12.4 mi)
-                                    Dropoff: Downtown Airport
-                                    """.trimIndent(),
-                                    savedThresholds
-                                )
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Test Uber Black")
-                        }
-                    }
-
-                    sampleResult?.let { res ->
-                        Spacer(modifier = Modifier.height(4.dp))
-                        val bg = when (res.status) {
-                            EvaluationStatus.WORTH_IT -> Color(0xFF1B5E20)
-                            EvaluationStatus.NOT_WORTH_IT -> Color(0xFFB71C1C)
-                            EvaluationStatus.UNABLE_TO_EVALUATE -> Color(0xFF424242)
-                        }
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = bg),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = "${res.status} (${res.app.displayName})",
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "${res.formattedPayout()} • ${res.formattedMiles()} • ${res.formattedMinutes()}",
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "${res.formattedDollarsPerMile()} | ${res.formattedDollarsPerHour()}",
-                                    color = Color.White
-                                )
-                                res.failedThresholds.forEach {
-                                    Text("• $it", color = Color(0xFFFFCDD2))
-                                }
-                                res.errorMessage?.let {
-                                    Text(it, color = Color(0xFFE0E0E0))
-                                }
-                            }
+                        res.errorMessage?.let {
+                            Text(it, color = Color(0xFFE0E0E0))
                         }
                     }
                 }
             }
         }
     }
+}
+
+private fun parseCurrencyInput(raw: String): Double? {
+    val cleaned = raw.replace("$", "").replace(",", "").trim()
+    val parsed = cleaned.toDoubleOrNull() ?: return null
+    return BigDecimal.valueOf(parsed).setScale(2, RoundingMode.HALF_UP).toDouble()
 }
 
 private fun formatDecimal(value: Double): String = String.format(Locale.US, "%.2f", value)
