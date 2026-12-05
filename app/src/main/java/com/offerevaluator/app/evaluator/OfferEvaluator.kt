@@ -11,6 +11,7 @@ class OfferEvaluator {
         // DoorDash thresholds
         const val DOORDASH_MIN_DOLLARS_PER_MILE = 1.50
         const val DOORDASH_MIN_DOLLARS_PER_HOUR = 22.00
+        const val DOORDASH_MIN_OFFER_PAYOUT = 8.00
         const val DOORDASH_EST_MINUTES_PER_MILE = 3.0
 
         // Uber Black thresholds
@@ -38,7 +39,6 @@ class OfferEvaluator {
             "UberBlack"
         )
 
-        // Matches "9 min (1.5 mi)", "1 hr 35 min (38.0 mi)", or "1 hr (45.0 mi)"
         private val UBER_MIN_MI_PAIR_REGEX = Regex(
             """(?:(\d+(?:\.\d+)?)\s*(?:hrs?\.?|hours?)\s*(?:(\d+(?:\.\d+)?)\s*(?:mins?\.?|minutes?)\s*)?|(\d+(?:\.\d+)?)\s*(?:mins?\.?|minutes?)\s*)\(\s*(\d+(?:\.\d+)?)\s*mi(?:les?)?\s*\)""",
             RegexOption.IGNORE_CASE
@@ -46,34 +46,38 @@ class OfferEvaluator {
 
         private val UBER_SUMMARY_BULLET_REGEX = Regex("""[•·]""")
 
-        // Matches $X.XX, $X, $ 14.50, or $1,200.50
+        // Stacked DoorDash order detection patterns
+        private val MULTIPLE_DROPOFFS_REGEX = Regex(
+            """multiple\s*drop[\s-]*offs?\s*\(\s*(\d+)\s*stops?\s*\)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val ORDER_COUNT_REGEX = Regex(
+            """\b(\d+)\s*(?:orders?|deliveries)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val STOPS_COUNT_REGEX = Regex(
+            """\b(\d+)\s*stops?\b""",
+            RegexOption.IGNORE_CASE
+        )
+
         private val DOLLAR_REGEX = Regex("""\$\s*(\d[\d,]*(?:\.\d{1,2})?)""")
-
-        // Fallback if ML Kit misreads DoorDash's bold "$" as "S" (e.g. S12.50 or S715)
         private val OCR_S_DOLLAR_REGEX = Regex("""(?:^|\s)[S$]\s*(\d+(?:\.\d{2})?)\b""")
-
-        // Fallback for DoorDash "12.50 Guaranteed" / "12.50 incl. tips" if $ was dropped
         private val DOORDASH_CONTEXT_AMOUNT_REGEX = Regex(
             """\b(\d+\.\d{2})\s*(?:guaranteed|incl|incI|total)""",
             RegexOption.IGNORE_CASE
         )
 
-        // Matches X.X mi, X mi, X.X miles
         private val DISTANCE_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mi|miles?)\b""", RegexOption.IGNORE_CASE)
-
         private val STATUS_BAR_CLOCK_PREFIX = Regex("""^\d{1,2}:\d{2}\b""")
         private val DOORDASH_DISTANCE_LINE_HINT = Regex(
             """(stops?\b|\(\s*\d+(?:\.\d+)?\s*mi|\bmins?\b|\bhrs?\b|[•·])""",
             RegexOption.IGNORE_CASE
         )
 
-        // Matches "1 hr 8 min", "2 hrs", "1 hour 20 mins", "1 hr. 35 min"
         private val HOURS_MINUTES_REGEX = Regex(
             """(\d+(?:\.\d+)?)\s*(?:hrs?\.?|hours?)(?:\s*(\d+(?:\.\d+)?)\s*(?:mins?\.?|minutes?))?""",
             RegexOption.IGNORE_CASE
         )
-
-        // Matches X min, X mins, X minutes
         private val TIME_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mins?\.?|minutes?)\b""", RegexOption.IGNORE_CASE)
 
         private val SUPPLEMENTAL_DOLLAR_CONTEXT = Regex(
@@ -132,7 +136,7 @@ class OfferEvaluator {
         val hasInclTips = Regex("""in[cl]{2}\.?\s*tips?""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val hasCustomerDropoff = Regex("""customer\s*drop[\s-]*off""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val hasMultipleDropoffs = Regex("""multiple\s*drop[\s-]*offs?""", RegexOption.IGNORE_CASE).containsMatchIn(text)
-        val hasStops = Regex("""\b\d+\s*stops?\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+        val hasStops = STOPS_COUNT_REGEX.containsMatchIn(text)
         val hasDeliverBy = Regex("""\bdeliver\s+by\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val hasAccept = containsWord(text, "Accept")
         val hasDelivery = containsWord(text, "Delivery") || containsWord(text, "Deliver")
@@ -196,6 +200,25 @@ class OfferEvaluator {
         }
     }
 
+    /**
+     * Determines how many DoorDash deliveries are combined in this offer:
+     * - "Multiple dropoffs (2 stops)" -> 2 orders
+     * - "2 orders" / "3 orders" -> 2 / 3 orders
+     * - "2 stops" -> 1 order (1 pickup + 1 dropoff); "3-4 stops" -> 2 orders; "5-6 stops" -> 3 orders
+     */
+    fun extractDoorDashOrderCount(text: String): Int {
+        MULTIPLE_DROPOFFS_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull()?.let { dropoffs ->
+            if (dropoffs >= 1) return dropoffs
+        }
+        ORDER_COUNT_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull()?.let { orders ->
+            if (orders >= 1) return orders
+        }
+        STOPS_COUNT_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull()?.let { stops ->
+            if (stops >= 1) return (stops + 1) / 2
+        }
+        return 1
+    }
+
     private fun containsWord(text: String, word: String): Boolean =
         Regex("""\b${Regex.escape(word)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
 
@@ -247,10 +270,32 @@ class OfferEvaluator {
             )
         }
 
+        val orderCount = extractDoorDashOrderCount(text)
+        val requiredMinPayout = roundTwoDecimals(thresholds.doorDashMinOfferPayout * orderCount)
+        val roundedPayout = roundTwoDecimals(payout)
+
         val dollarsPerMile = roundTwoDecimals(payout / totalMiles)
         val dollarsPerHour = roundTwoDecimals((payout / totalMinutes) * 60.0)
 
         val failedThresholds = mutableListOf<String>()
+        if (requiredMinPayout > 0.0 && roundedPayout < requiredMinPayout) {
+            failedThresholds += if (orderCount > 1) {
+                String.format(
+                    Locale.US,
+                    "Below $%.2f minimum for %d orders ($%.2f)",
+                    requiredMinPayout,
+                    orderCount,
+                    roundedPayout
+                )
+            } else {
+                String.format(
+                    Locale.US,
+                    "Below $%.2f minimum payout ($%.2f)",
+                    requiredMinPayout,
+                    roundedPayout
+                )
+            }
+        }
         if (dollarsPerMile < thresholds.doorDashMinPerMile) {
             failedThresholds += String.format(
                 Locale.US,
@@ -271,7 +316,7 @@ class OfferEvaluator {
         val isWorthIt = failedThresholds.isEmpty()
         return OfferResult(
             app = RideshareApp.DOORDASH,
-            payout = roundTwoDecimals(payout),
+            payout = roundedPayout,
             totalMiles = roundTwoDecimals(totalMiles),
             totalMinutes = roundTwoDecimals(totalMinutes),
             dollarsPerMile = dollarsPerMile,
@@ -280,7 +325,9 @@ class OfferEvaluator {
             status = if (isWorthIt) EvaluationStatus.WORTH_IT else EvaluationStatus.NOT_WORTH_IT,
             failedThresholds = failedThresholds,
             timeWasEstimated = timeWasEstimated,
-            offerSignature = buildSignature(RideshareApp.DOORDASH, payout, totalMiles, totalMinutes)
+            offerSignature = buildSignature(RideshareApp.DOORDASH, payout, totalMiles, totalMinutes, orderCount),
+            orderCount = orderCount,
+            requiredMinPayout = requiredMinPayout
         )
     }
 
@@ -356,7 +403,7 @@ class OfferEvaluator {
             status = if (isWorthIt) EvaluationStatus.WORTH_IT else EvaluationStatus.NOT_WORTH_IT,
             failedThresholds = failedThresholds,
             timeWasEstimated = false,
-            offerSignature = buildSignature(RideshareApp.UBER, payout, totalMiles, totalMinutes)
+            offerSignature = buildSignature(RideshareApp.UBER, payout, totalMiles, totalMinutes, 1)
         )
     }
 
@@ -531,12 +578,10 @@ class OfferEvaluator {
             }
         }
 
-        // Priority 1: Explicitly labeled Pickup and Trip lines
         if (pickupMi != null && pickupMin != null && tripMi != null && tripMin != null) {
             return UberSegments(pickupMi, pickupMin, tripMi, tripMin)
         }
 
-        // Priority 2: Both parenthesized segment lines ("11 min (3.5 mi)" + "57 mins (35.2 mi)")
         if (parenthesizedSegments.size >= 2) {
             val (pMin, pMi) = parenthesizedSegments[0]
             val (tMin, tMi) = parenthesizedSegments[1]
@@ -548,8 +593,6 @@ class OfferEvaluator {
             )
         }
 
-        // Priority 3: If one segment failed OCR, use Uber's top summary total directly ("1 hr 8 min • 38.7 mi")
-        // instead of ever adding Summary + Trip together.
         extractUberSummaryLine(lines)?.let { (summaryMin, summaryMi) ->
             return UberSegments(
                 pickupMiles = summaryMi,
@@ -567,13 +610,11 @@ class OfferEvaluator {
             .replace("\r\n", "\n")
             .replace('\u00A0', ' ')
             .replace(Regex("""\$\s+"""), "$")
-            // Fix OCR misreading "1"/"11" as "l", "I", or "|" right before hr/min (e.g. "ll min" -> "11 min")
             .replace(
                 Regex("""(?<![A-Za-z])([0-9]*[lI|][0-9lI|]*)\s*(?=(?:hrs?\.?|hours?|mins?\.?|minutes?)\b)""", RegexOption.IGNORE_CASE)
             ) { m ->
                 m.groupValues[1].replace('l', '1').replace('I', '1').replace('|', '1') + " "
             }
-            // Merge "1 hr\n35 min" if ML Kit split hours and minutes across lines
             .replace(
                 Regex("""(\d+\s*(?:hrs?\.?|hours?))\s*\n\s*(\d+\s*(?:mins?\.?|minutes?))""", RegexOption.IGNORE_CASE),
                 "$1 $2"
@@ -592,8 +633,9 @@ class OfferEvaluator {
         app: RideshareApp,
         payout: Double,
         miles: Double,
-        minutes: Double
-    ): String = String.format(Locale.US, "%s|%.2f|%.2f|%.1f", app.name, payout, miles, minutes)
+        minutes: Double,
+        orderCount: Int
+    ): String = String.format(Locale.US, "%s|%.2f|%.2f|%.1f|%d", app.name, payout, miles, minutes, orderCount)
 
     private fun unableToEvaluate(
         app: RideshareApp,
