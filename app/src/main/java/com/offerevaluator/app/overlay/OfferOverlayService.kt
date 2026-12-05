@@ -625,7 +625,11 @@ private fun OverlayBannerCard(
         result?.status == EvaluationStatus.NOT_WORTH_IT -> Color(0xEEB71C1C)
         else -> Color(0xEE424242)
     }
-
+val orderSuffix = if (result != null && result.app == RideshareApp.DOORDASH && result.orderCount > 1) {
+        " (${result.orderCount} orders)"
+    } else {
+        ""
+    }
     val bannerTitle = when {
         !isProjectionActive -> "SCAN PAUSED"
         result?.status == EvaluationStatus.WORTH_IT -> "WORTH IT — ${result.app.displayName}"
