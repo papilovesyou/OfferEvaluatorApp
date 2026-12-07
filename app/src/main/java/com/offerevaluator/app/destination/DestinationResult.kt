@@ -55,7 +55,8 @@ data class DeliveryDestination(
     val confidence: ConfidenceLevel,
     val confidenceScore: Int? = null,
     val supportingInfo: String? = null,
-    val usedOpenStreetMap: Boolean = false
+    val usedOpenStreetMap: Boolean = false,
+    val propertyImageJpeg: ByteArray? = null
 )
 
 data class DestinationIntelligenceState(
