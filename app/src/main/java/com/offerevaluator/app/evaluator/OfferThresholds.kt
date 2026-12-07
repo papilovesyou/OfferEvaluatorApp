@@ -8,7 +8,8 @@ data class OfferThresholds(
     val doorDashMinPerHour: Double = OfferEvaluator.DOORDASH_MIN_DOLLARS_PER_HOUR,
     val doorDashMinOfferPayout: Double = OfferEvaluator.DOORDASH_MIN_OFFER_PAYOUT,
     val uberMinPerMile: Double = OfferEvaluator.UBER_MIN_DOLLARS_PER_MILE,
-    val uberMinPerHour: Double = OfferEvaluator.UBER_MIN_DOLLARS_PER_HOUR
+    val uberMinPerHour: Double = OfferEvaluator.UBER_MIN_DOLLARS_PER_HOUR,
+    val geminiApiKey: String = ""
 ) {
     fun summaryText(): String = String.format(
         Locale.US,
@@ -28,6 +29,7 @@ object ThresholdStore {
     private const val KEY_DD_MIN_PAYOUT = "dd_min_offer_payout"
     private const val KEY_UBER_MILE = "uber_min_per_mile"
     private const val KEY_UBER_HOUR = "uber_min_per_hour"
+    private const val KEY_GEMINI_API_KEY = "gemini_api_key"
 
     fun load(context: Context): OfferThresholds {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -41,13 +43,15 @@ object ThresholdStore {
             ?: OfferEvaluator.UBER_MIN_DOLLARS_PER_MILE
         val uberHour = prefs.getString(KEY_UBER_HOUR, null)?.toDoubleOrNull()
             ?: OfferEvaluator.UBER_MIN_DOLLARS_PER_HOUR
+        val geminiKey = prefs.getString(KEY_GEMINI_API_KEY, "") ?: ""
 
         return OfferThresholds(
             doorDashMinPerMile = ddMile,
             doorDashMinPerHour = ddHour,
             doorDashMinOfferPayout = ddMinPayout,
             uberMinPerMile = uberMile,
-            uberMinPerHour = uberHour
+            uberMinPerHour = uberHour,
+            geminiApiKey = geminiKey
         )
     }
 
@@ -59,11 +63,13 @@ object ThresholdStore {
             .putString(KEY_DD_MIN_PAYOUT, thresholds.doorDashMinOfferPayout.toString())
             .putString(KEY_UBER_MILE, thresholds.uberMinPerMile.toString())
             .putString(KEY_UBER_HOUR, thresholds.uberMinPerHour.toString())
+            .putString(KEY_GEMINI_API_KEY, thresholds.geminiApiKey.trim())
             .apply()
     }
 
     fun reset(context: Context): OfferThresholds {
-        val defaults = OfferThresholds()
+        val current = load(context)
+        val defaults = OfferThresholds(geminiApiKey = current.geminiApiKey)
         save(context, defaults)
         return defaults
     }
