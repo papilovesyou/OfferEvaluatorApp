@@ -10,6 +10,7 @@ import kotlin.math.roundToInt
 class DestinationIntelligenceEngine(context: Context) {
 
     private val osmClient = OsmDestinationClient(context.applicationContext)
+    private val geminiClient = GeminiPropertyClient()
     private val executor = Executors.newSingleThreadExecutor()
     private val offerCache = ConcurrentHashMap<String, List<DeliveryDestination>>()
 
