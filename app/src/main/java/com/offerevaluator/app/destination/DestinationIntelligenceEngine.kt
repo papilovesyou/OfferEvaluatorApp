@@ -61,9 +61,32 @@ class DestinationIntelligenceEngine(context: Context) {
             }
         }
 
+        // Fast path (0ms, zero network): Wait until user taps a pin on the map to show the address pill
+        if (ocrContext.tappedAddresses.isEmpty()) {
+            val count = orderCount.coerceIn(1, 4)
+            val prompt = (1..count).map { idx ->
+                DeliveryDestination(
+                    deliveryIndex = idx,
+                    classification = PropertyClassification.UNKNOWN,
+                    confidence = ConfidenceLevel.LOW,
+                    confidenceScore = null,
+                    supportingInfo = "Tap delivery pin on map to check House / Apt"
+                )
+            }
+            onResult(
+                DestinationIntelligenceState(
+                    offerSignature = offerSignature,
+                    evidenceKey = evidenceKey,
+                    isLoading = false,
+                    destinations = prompt
+                )
+            )
+            return
+        }
+
         executor.execute {
             val destinations = try {
-                classifyAllDeliveries(orderCount, pins, ocrContext)
+                classifyAllTappedDeliveries(orderCount, ocrContext)
             } catch (_: Exception) {
                 (1..orderCount).map { idx ->
                     DeliveryDestination(
@@ -71,12 +94,11 @@ class DestinationIntelligenceEngine(context: Context) {
                         classification = PropertyClassification.UNKNOWN,
                         confidence = ConfidenceLevel.LOW,
                         confidenceScore = null,
-                        supportingInfo = "Lookup failed; insufficient data"
+                        supportingInfo = "Lookup failed; check connection"
                     )
                 }
             }
 
-            // Never permanently cache UNKNOWN so tapping a pin or retrying refreshes cleanly
             if (destinations.any { it.classification != PropertyClassification.UNKNOWN }) {
                 offerCache[evidenceKey] = destinations
             }
@@ -92,37 +114,28 @@ class DestinationIntelligenceEngine(context: Context) {
         }
     }
 
-    private fun classifyAllDeliveries(
+    private fun classifyAllTappedDeliveries(
         orderCount: Int,
-        pins: List<PinCandidate>,
         ocrContext: MapOcrContext
     ): List<DeliveryDestination> {
         val count = orderCount.coerceIn(1, 4)
+        val anchor = resolveRegionAnchor(ocrContext)
 
-        if (ocrContext.tappedAddresses.isNotEmpty()) {
-            val anchor = resolveRegionAnchor(ocrContext)
-            val tappedResults = ocrContext.tappedAddresses.mapIndexed { idx, tappedAddr ->
-                classifyTappedAddress(idx + 1, tappedAddr, anchor, ocrContext)
-            }
-            if (count == 1) {
-                return listOf(tappedResults.first())
-            }
-            return (1..count).map { deliveryIdx ->
-                tappedResults.getOrNull(deliveryIdx - 1) ?: DeliveryDestination(
-                    deliveryIndex = deliveryIdx,
-                    classification = PropertyClassification.UNKNOWN,
-                    confidence = ConfidenceLevel.LOW,
-                    confidenceScore = null,
-                    supportingInfo = "Tap delivery pin $deliveryIdx on map to inspect address"
-                )
-            }
+        val tappedResults = ocrContext.tappedAddresses.mapIndexed { idx, tappedAddr ->
+            classifyTappedAddress(idx + 1, tappedAddr, anchor, ocrContext)
         }
 
-        // Before user taps a pin, estimate from visible pin + map labels
-        val deliveryPins = selectDeliveryPins(count, pins, ocrContext)
+        if (count == 1) {
+            return listOf(tappedResults.first())
+        }
         return (1..count).map { deliveryIdx ->
-            val pin = deliveryPins.getOrNull(deliveryIdx - 1)
-            classifyFromPinAndLabels(deliveryIdx, pin, ocrContext)
+            tappedResults.getOrNull(deliveryIdx - 1) ?: DeliveryDestination(
+                deliveryIndex = deliveryIdx,
+                classification = PropertyClassification.UNKNOWN,
+                confidence = ConfidenceLevel.LOW,
+                confidenceScore = null,
+                supportingInfo = "Tap delivery pin $deliveryIdx on map to check House / Apt"
+            )
         }
     }
 
@@ -133,10 +146,8 @@ class DestinationIntelligenceEngine(context: Context) {
             ocrContext.mapLabels.firstOrNull { !it.isRoadLabel }?.text
         )
         for (q in anchorQueries) {
-            val match = osmClient.geocodeArea(q)
-            if (match != null) {
-                return match.lat to match.lon
-            }
+            val pt = osmClient.geocodeAreaPoint(q)
+            if (pt != null) return pt
         }
         return null
     }
@@ -149,60 +160,50 @@ class DestinationIntelligenceEngine(context: Context) {
     ): DeliveryDestination {
         val fullAddrText = tappedAddress.text
 
-        // Direct unit clue inside the tapped address pill itself (e.g. "3205 Allen St Apt 204")
+        // Instant local match if Apt / Unit / # is directly in the tapped address
         if (APT_ADDRESS_INDICATOR_REGEX.containsMatchIn(fullAddrText)) {
             return DeliveryDestination(
                 deliveryIndex = deliveryIndex,
                 classification = PropertyClassification.APARTMENT,
                 confidence = ConfidenceLevel.HIGH,
-                confidenceScore = 92,
-                supportingInfo = "$fullAddrText • Unit/Apt indicator"
+                confidenceScore = 94,
+                supportingInfo = "$fullAddrText • Unit/Apt number shown"
             )
         }
 
-        // Strip trailing Apt/Suite for clean street geocoding if present
         val baseStreetQuery = fullAddrText
             .replace(Regex(""",\s*(?:apt|unit|ste|suite|fl|rm|#).*$""", RegexOption.IGNORE_CASE), "")
             .trim()
         val houseNumber = baseStreetQuery.substringBefore(" ").trim()
 
-        // 1) Bounded search within 28 miles of the restaurant's delivery zone
-        var matches = if (regionAnchor != null) {
-            osmClient.geocodeCandidates(baseStreetQuery, regionAnchor.first, regionAnchor.second, bounded = true)
-        } else {
-            emptyList()
-        }
+        // Fast Google Geocoder + Photon lookup (~200-400ms total)
+        var matches = osmClient.geocodeAddressFast(
+            streetQuery = baseStreetQuery,
+            anchorLat = regionAnchor?.first,
+            anchorLon = regionAnchor?.second
+        )
 
-        // 2) Fallback: pair with nearest visible map locality label (e.g. "Merrifield", "Falls Church")
         if (matches.isEmpty()) {
-            val nearbyLocalities = ocrContext.mapLabels
+            val nearestLocality = ocrContext.mapLabels
                 .filter { !it.isRoadLabel }
-                .sortedBy { hypot(it.normX - tappedAddress.normX, it.normY - tappedAddress.normY) }
-                .take(2)
-            for (loc in nearbyLocalities) {
-                matches = osmClient.geocodeCandidates(
-                    "$baseStreetQuery, ${loc.text}",
-                    regionAnchor?.first,
-                    regionAnchor?.second,
-                    bounded = regionAnchor != null
+                .minByOrNull { hypot(it.normX - tappedAddress.normX, it.normY - tappedAddress.normY) }
+            if (nearestLocality != null) {
+                matches = osmClient.geocodeAddressFast(
+                    streetQuery = "$baseStreetQuery, ${nearestLocality.text}",
+                    anchorLat = regionAnchor?.first,
+                    anchorLon = regionAnchor?.second
                 )
-                if (matches.isNotEmpty()) break
             }
         }
 
-        // 3) Unbounded retry with region preference if bounded missed
-        if (matches.isEmpty() && regionAnchor != null) {
-            matches = osmClient.geocodeCandidates(baseStreetQuery, regionAnchor.first, regionAnchor.second, bounded = false)
-        }
-
-        val bestMatch = matches.firstOrNull()
-        if (bestMatch == null) {
+        val primary = matches.firstOrNull()
+        if (primary == null) {
             if (SUITE_INDICATOR_REGEX.containsMatchIn(fullAddrText)) {
                 return DeliveryDestination(
                     deliveryIndex = deliveryIndex,
                     classification = PropertyClassification.COMMERCIAL,
                     confidence = ConfidenceLevel.MEDIUM,
-                    confidenceScore = 72,
+                    confidenceScore = 74,
                     supportingInfo = "$fullAddrText • Suite indicator"
                 )
             }
@@ -211,11 +212,28 @@ class DestinationIntelligenceEngine(context: Context) {
                 classification = PropertyClassification.UNKNOWN,
                 confidence = ConfidenceLevel.LOW,
                 confidenceScore = null,
-                supportingInfo = "Could not locate $baseStreetQuery on OpenStreetMap"
+                supportingInfo = "Could not locate $baseStreetQuery"
             )
         }
 
-        val nearbyElements = osmClient.queryNearbyBuildings(bestMatch.lat, bestMatch.lon, 160)
+        val shortDisplay = primary.displayName.split(",").take(2).joinToString(",").trim()
+
+        // Check if Photon already returned a clear building/POI tag (avoids extra Overpass wait!)
+        val photonDirect = classifyExactBuildingTags(primary.extratags)
+        if (photonDirect != PropertyClassification.UNKNOWN) {
+            val tagDetail = primary.extratags["name"] ?: primary.osmType ?: primary.osmClass ?: "matched"
+            return DeliveryDestination(
+                deliveryIndex = deliveryIndex,
+                classification = photonDirect,
+                confidence = ConfidenceLevel.HIGH,
+                confidenceScore = 90,
+                supportingInfo = "$shortDisplay • $tagDetail",
+                usedOpenStreetMap = true
+            )
+        }
+
+        // Fast Overpass query around the exact Google Geocoder rooftop point
+        val nearbyElements = osmClient.queryNearbyBuildings(primary.lat, primary.lon, 140)
         return evaluateExactAddressAndOsm(
             deliveryIndex = deliveryIndex,
             addressText = fullAddrText,
@@ -235,7 +253,6 @@ class DestinationIntelligenceEngine(context: Context) {
         val primary = geocodeMatches.first()
         val shortDisplay = primary.displayName.split(",").take(2).joinToString(",").trim()
 
-        // 1. Check multi-unit address nodes matching house number
         val exactAddressElements = elements.filter { el ->
             el.tags["addr:housenumber"]?.equals(houseNumber, ignoreCase = true) == true
         }
@@ -248,52 +265,34 @@ class DestinationIntelligenceEngine(context: Context) {
                 classification = PropertyClassification.APARTMENT,
                 confidence = ConfidenceLevel.HIGH,
                 confidenceScore = 92,
-                supportingInfo = "$shortDisplay • Multi-unit ($unitNodesCount units in OSM)",
+                supportingInfo = "$shortDisplay • Multi-unit ($unitNodesCount units)",
                 usedOpenStreetMap = true
             )
         }
 
-        // Elements within 45 meters of the geocoded coordinate
         val closeElements = elements.filter { el ->
             val dLat = el.lat?.let { (it - primary.lat) * 111_000.0 }
             val dLon = el.lon?.let { (it - primary.lon) * 111_000.0 * cos(Math.toRadians(primary.lat)) }
             dLat != null && dLon != null && hypot(dLat, dLon) <= 45.0
         }
 
-        // 2. Check explicit building / tourism / shop / amenity tags at the address
         val exactOrClose = (exactAddressElements + closeElements).distinct()
         for (el in exactOrClose) {
             val directClass = classifyExactBuildingTags(el.tags)
             if (directClass != PropertyClassification.UNKNOWN) {
-                val tagLabel = el.tags["building"] ?: el.tags["tourism"] ?: el.tags["shop"] ?: el.tags["amenity"] ?: "matched"
+                val tagLabel = el.tags["name"] ?: el.tags["building"] ?: el.tags["tourism"] ?: el.tags["shop"] ?: "matched"
                 return DeliveryDestination(
                     deliveryIndex = deliveryIndex,
                     classification = directClass,
                     confidence = ConfidenceLevel.HIGH,
                     confidenceScore = 91,
-                    supportingInfo = "$shortDisplay • OSM $tagLabel",
+                    supportingInfo = "$shortDisplay • $tagLabel",
                     usedOpenStreetMap = true
                 )
             }
         }
 
-        // 3. Check Nominatim's own classification/extratags
-        val nomClass = classifySingleTagMap(
-            mapOfNotNull("class" to primary.osmClass, "type" to primary.osmType) + primary.extratags
-        )
-        if (nomClass != PropertyClassification.UNKNOWN) {
-            return DeliveryDestination(
-                deliveryIndex = deliveryIndex,
-                classification = nomClass,
-                confidence = ConfidenceLevel.HIGH,
-                confidenceScore = 88,
-                supportingInfo = "$shortDisplay • OpenStreetMap (${primary.osmType ?: primary.osmClass})",
-                usedOpenStreetMap = true
-            )
-        }
-
-        // 4. Physical footprint + surrounding street/landuse/address-cluster analysis
-        //    Handles the ~70% of US suburbs where OSM only tags building=yes or building=residential.
+        // Physical footprint + parking lot + residential street + multi-address clustering analysis
         val footprintResult = inferFromBuildingFootprintAndContext(
             deliveryIndex = deliveryIndex,
             shortDisplay = shortDisplay.ifBlank { addressText },
@@ -305,13 +304,10 @@ class DestinationIntelligenceEngine(context: Context) {
             return footprintResult
         }
 
-        // 5. Fallback to broader 160m building tag consensus
         return evaluateOsmConsensus(
             deliveryIndex = deliveryIndex,
             areaLabel = shortDisplay.ifBlank { addressText },
-            directGeocodeClass = PropertyClassification.UNKNOWN,
-            elements = elements,
-            labelHint = null
+            elements = elements
         )
     }
 
@@ -329,7 +325,16 @@ class DestinationIntelligenceEngine(context: Context) {
         val hasResidentialLanduse = landuseTags.any { it == "residential" }
         val isResidentialStreet = highwayTags.any { it == "residential" || it == "living_street" }
 
-        // Check if businesses/shops sit right on or within 55m of the matched coordinate
+        // Apartment complexes & shopping centers have parking lots/aisles; detached houses do not
+        val hasNearbyParkingLot = allElements.any { el ->
+            val isParking = el.tags["amenity"]?.lowercase() == "parking" ||
+                el.tags["service"]?.lowercase() == "parking_aisle"
+            if (!isParking) return@any false
+            val dLat = el.lat?.let { (it - primary.lat) * 111_000.0 } ?: return@any true
+            val dLon = el.lon?.let { (it - primary.lon) * 111_000.0 * cos(Math.toRadians(primary.lat)) } ?: return@any true
+            hypot(dLat, dLon) <= 75.0
+        }
+
         val nearbyBusinessCount = allElements.count { el ->
             val isBiz = !el.tags["shop"].isNullOrBlank() ||
                 el.tags["amenity"]?.lowercase() in setOf(
@@ -340,16 +345,14 @@ class DestinationIntelligenceEngine(context: Context) {
             if (!isBiz) return@count false
             val dLat = el.lat?.let { (it - primary.lat) * 111_000.0 } ?: return@count false
             val dLon = el.lon?.let { (it - primary.lon) * 111_000.0 * cos(Math.toRadians(primary.lat)) } ?: return@count false
-            hypot(dLat, dLon) <= 55.0
+            hypot(dLat, dLon) <= 60.0
         }
 
-        // Count distinct street house numbers clustered within 45m (multi-unit garden apartments often have 3+ numbers per building)
         val distinctCloseHouseNumbers = closeElements
             .mapNotNull { it.tags["addr:housenumber"] }
             .distinct()
             .size
 
-        // Find the building footprint closest to the matched point
         val closeBuildings = closeElements
             .filter { it.tags.containsKey("building") && it.approxAreaSqM != null }
             .sortedBy { el ->
@@ -359,15 +362,14 @@ class DestinationIntelligenceEngine(context: Context) {
             }
 
         val nearestBuilding = closeBuildings.firstOrNull()
-        val area = nearestBuilding?.approxAreaSqM
+        val area = nearestBuilding?.approxAreaSqM ?: primary.approxAreaSqM
         val maxDim = nearestBuilding?.maxDimM
 
-        // Check surrounding building footprint sizes within 160m
         val nearbyBuildingAreas = allElements.mapNotNull {
             if (it.tags.containsKey("building")) it.approxAreaSqM else null
         }
         val smallDetachedCount = nearbyBuildingAreas.count { it in 60.0..480.0 }
-        val largeMultiUnitCount = nearbyBuildingAreas.count { it >= 750.0 }
+        val largeMultiUnitCount = nearbyBuildingAreas.count { it >= 650.0 }
 
         return when {
             nearbyBusinessCount >= 2 || (hasCommercialLanduse && nearbyBusinessCount >= 1) ||
@@ -376,48 +378,55 @@ class DestinationIntelligenceEngine(context: Context) {
                     deliveryIndex = deliveryIndex,
                     classification = PropertyClassification.COMMERCIAL,
                     confidence = ConfidenceLevel.MEDIUM,
-                    confidenceScore = 75,
-                    supportingInfo = "$shortDisplay • Commercial/retail area in OSM",
+                    confidenceScore = 76,
+                    supportingInfo = "$shortDisplay • Commercial/retail zone",
                     usedOpenStreetMap = true
                 )
             }
 
-            // Large multi-unit residential footprint or 3+ house numbers clustered in one spot
+            // Apartment indicators: 3+ street numbers on one building, OR large residential footprint (>= 650 m²),
+            // OR residential building next to a parking lot/aisle
             (distinctCloseHouseNumbers >= 3 && !hasCommercialLanduse) ||
-                (area != null && area >= 750.0 && !hasCommercialLanduse && (hasResidentialLanduse || isResidentialStreet || largeMultiUnitCount >= 2)) -> {
+                (area != null && area >= 650.0 && !hasCommercialLanduse) ||
+                (hasNearbyParkingLot && !hasCommercialLanduse && nearbyBusinessCount == 0 && (hasResidentialLanduse || largeMultiUnitCount >= 1)) -> {
+                val detail = when {
+                    distinctCloseHouseNumbers >= 3 -> "$distinctCloseHouseNumbers clustered addresses"
+                    hasNearbyParkingLot -> "Residential complex with parking lot"
+                    else -> "Multi-unit footprint (${area?.roundToInt() ?: 0} m²)"
+                }
                 DeliveryDestination(
                     deliveryIndex = deliveryIndex,
                     classification = PropertyClassification.APARTMENT,
                     confidence = ConfidenceLevel.MEDIUM,
                     confidenceScore = 76,
-                    supportingInfo = "$shortDisplay • Multi-unit residential footprint (${area?.roundToInt() ?: 0} m²)",
+                    supportingInfo = "$shortDisplay • $detail",
                     usedOpenStreetMap = true
                 )
             }
 
-            // Small detached residential building footprint on a residential street/neighborhood
+            // Detached House indicators: small footprint (60-480 m², < 30m), single address, no parking lot, residential street/block
             area != null && area in 60.0..480.0 && (maxDim == null || maxDim < 30.0) &&
-                distinctCloseHouseNumbers <= 1 && nearbyBusinessCount == 0 &&
-                (isResidentialStreet || hasResidentialLanduse || smallDetachedCount >= 3) -> {
+                distinctCloseHouseNumbers <= 1 && nearbyBusinessCount == 0 && !hasNearbyParkingLot &&
+                (isResidentialStreet || hasResidentialLanduse || smallDetachedCount >= 2) -> {
                 DeliveryDestination(
                     deliveryIndex = deliveryIndex,
                     classification = PropertyClassification.HOUSE,
                     confidence = ConfidenceLevel.MEDIUM,
-                    confidenceScore = 74,
-                    supportingInfo = "$shortDisplay • Detached footprint (${area.roundToInt()} m²) on residential block",
+                    confidenceScore = 75,
+                    supportingInfo = "$shortDisplay • Detached house footprint (${area.roundToInt()} m²)",
                     usedOpenStreetMap = true
                 )
             }
 
-            // Even if the exact building polygon wasn't traced, if street is residential + surrounded by detached houses
+            // Residential street surrounded by detached footprints even if this exact house wasn't traced
             area == null && (isResidentialStreet || hasResidentialLanduse) &&
-                smallDetachedCount >= 4 && largeMultiUnitCount == 0 && nearbyBusinessCount == 0 -> {
+                smallDetachedCount >= 3 && largeMultiUnitCount == 0 && !hasNearbyParkingLot && nearbyBusinessCount == 0 -> {
                 DeliveryDestination(
                     deliveryIndex = deliveryIndex,
                     classification = PropertyClassification.HOUSE,
                     confidence = ConfidenceLevel.MEDIUM,
                     confidenceScore = 68,
-                    supportingInfo = "$shortDisplay • Detached residential street in OSM",
+                    supportingInfo = "$shortDisplay • Detached residential street",
                     usedOpenStreetMap = true
                 )
             }
@@ -455,137 +464,16 @@ class DestinationIntelligenceEngine(context: Context) {
         }
     }
 
-    private fun selectDeliveryPins(
-        orderCount: Int,
-        pins: List<PinCandidate>,
-        ocrContext: MapOcrContext
-    ): List<PinCandidate> {
-        if (pins.size <= orderCount) return pins
-        val storeStreet = ocrContext.storeAddress?.split(",")?.firstOrNull()?.trim()
-        if (!storeStreet.isNullOrBlank()) {
-            val storeLabel = ocrContext.mapLabels.firstOrNull {
-                it.text.contains(storeStreet.take(8), ignoreCase = true)
-            }
-            if (storeLabel != null) {
-                val storePin = pins.minByOrNull {
-                    hypot(it.normX - storeLabel.normX, it.normY - storeLabel.normY)
-                }
-                val filtered = pins.filter { it != storePin }
-                if (filtered.size >= orderCount) {
-                    return filtered.take(orderCount)
-                }
-            }
-        }
-        return pins.take(orderCount)
-    }
-
-    private fun classifyFromPinAndLabels(
-        deliveryIndex: Int,
-        pin: PinCandidate?,
-        ocrContext: MapOcrContext
-    ): DeliveryDestination {
-        val nearestLabels = if (pin != null) {
-            ocrContext.mapLabels
-                .map { label -> label to hypot(label.normX - pin.normX, label.normY - pin.normY) }
-                .filter { (_, dist) -> dist <= 0.42f }
-                .sortedBy { (_, dist) -> dist }
-                .map { (label, _) -> label }
-        } else {
-            emptyList()
-        }
-
-        if (pin == null || (nearestLabels.isEmpty() && ocrContext.cityStateAnchor == null)) {
-            return DeliveryDestination(
-                deliveryIndex = deliveryIndex,
-                classification = PropertyClassification.UNKNOWN,
-                confidence = ConfidenceLevel.LOW,
-                confidenceScore = null,
-                supportingInfo = "Tap delivery pin on map to reveal street address"
-            )
-        }
-
-        val labelHint = detectLabelHint(nearestLabels.take(2))
-        val primaryLabel = nearestLabels.firstOrNull { it.isRoadLabel } ?: nearestLabels.firstOrNull()
-        val regionAnchor = resolveRegionAnchor(ocrContext)
-        val query = primaryLabel?.text ?: return labelHint ?: DeliveryDestination(
-            deliveryIndex = deliveryIndex,
-            classification = PropertyClassification.UNKNOWN,
-            confidence = ConfidenceLevel.LOW,
-            confidenceScore = null,
-            supportingInfo = "Tap delivery pin on map to reveal street address"
-        )
-
-        val matches = osmClient.geocodeCandidates(
-            query = query,
-            anchorLat = regionAnchor?.first,
-            anchorLon = regionAnchor?.second,
-            bounded = regionAnchor != null
-        )
-        val geocodeMatch = matches.firstOrNull() ?: return labelHint ?: DeliveryDestination(
-            deliveryIndex = deliveryIndex,
-            classification = PropertyClassification.UNKNOWN,
-            confidence = ConfidenceLevel.LOW,
-            confidenceScore = null,
-            supportingInfo = "Tap delivery pin for exact address ($query)"
-        )
-
-        val directGeocodeClass = classifySingleTagMap(
-            mapOfNotNull("class" to geocodeMatch.osmClass, "type" to geocodeMatch.osmType) + geocodeMatch.extratags
-        )
-        val nearbyElements = osmClient.queryNearbyBuildings(geocodeMatch.lat, geocodeMatch.lon, 160)
-        return evaluateOsmConsensus(
-            deliveryIndex = deliveryIndex,
-            areaLabel = primaryLabel.text,
-            directGeocodeClass = directGeocodeClass,
-            elements = nearbyElements,
-            labelHint = labelHint
-        )
-    }
-
-    private fun detectLabelHint(nearbyLabels: List<MapLabel>): DeliveryDestination? {
-        for (label in nearbyLabels) {
-            val txt = label.text
-            when {
-                HOTEL_LABEL_REGEX.containsMatchIn(txt) -> return DeliveryDestination(
-                    deliveryIndex = 1,
-                    classification = PropertyClassification.HOTEL,
-                    confidence = ConfidenceLevel.MEDIUM,
-                    confidenceScore = 72,
-                    supportingInfo = "Map label near pin: $txt"
-                )
-                APARTMENT_LABEL_REGEX.containsMatchIn(txt) -> return DeliveryDestination(
-                    deliveryIndex = 1,
-                    classification = PropertyClassification.APARTMENT,
-                    confidence = ConfidenceLevel.MEDIUM,
-                    confidenceScore = 70,
-                    supportingInfo = "Map label near pin: $txt"
-                )
-                COMMERCIAL_LABEL_REGEX.containsMatchIn(txt) -> return DeliveryDestination(
-                    deliveryIndex = 1,
-                    classification = PropertyClassification.COMMERCIAL,
-                    confidence = ConfidenceLevel.MEDIUM,
-                    confidenceScore = 68,
-                    supportingInfo = "Map label near pin: $txt"
-                )
-            }
-        }
-        return null
-    }
-
     private fun evaluateOsmConsensus(
         deliveryIndex: Int,
         areaLabel: String,
-        directGeocodeClass: PropertyClassification,
-        elements: List<OsmElementTags>,
-        labelHint: DeliveryDestination?
+        elements: List<OsmElementTags>
     ): DeliveryDestination {
         var houseCount = 0
         var apartmentCount = 0
         var hotelCount = 0
         var commercialCount = 0
         var otherCount = 0
-        var genericResidentialCount = 0
-        var hasLanduseCommercial = false
 
         for (el in elements) {
             val tags = el.tags
@@ -593,15 +481,10 @@ class DestinationIntelligenceEngine(context: Context) {
             val tourism = tags["tourism"]?.lowercase()
             val shop = tags["shop"]
             val amenity = tags["amenity"]?.lowercase()
-            val landuse = tags["landuse"]?.lowercase()
             val residential = tags["residential"]?.lowercase()
             val levels = tags["building:levels"]?.toIntOrNull()
             val flats = tags["building:flats"]?.toIntOrNull()
             val name = tags["name"] ?: ""
-
-            if (landuse == "commercial" || landuse == "retail") {
-                hasLanduseCommercial = true
-            }
 
             when {
                 tourism == "hotel" || tourism == "motel" || building == "hotel" ||
@@ -612,54 +495,20 @@ class DestinationIntelligenceEngine(context: Context) {
                     building == "bungalow" || building == "terrace" -> houseCount++
                 building == "commercial" || building == "office" || building == "retail" ||
                     building == "warehouse" || building == "industrial" || !shop.isNullOrBlank() -> commercialCount++
-                building == "residential" -> {
-                    when {
-                        (flats != null && flats >= 3) || (levels != null && levels >= 3) ||
-                            tags.containsKey("addr:flats") -> apartmentCount++
-                        else -> genericResidentialCount++
-                    }
-                }
+                building == "residential" && ((flats != null && flats >= 3) || (levels != null && levels >= 3)) -> apartmentCount++
                 building == "school" || building == "hospital" || building == "church" ||
                     amenity in setOf("school", "university", "hospital", "place_of_worship") -> otherCount++
             }
         }
 
-        if (directGeocodeClass == PropertyClassification.HOTEL && (hotelCount >= 1 || labelHint?.classification == PropertyClassification.HOTEL)) {
-            return DeliveryDestination(
-                deliveryIndex = deliveryIndex,
-                classification = PropertyClassification.HOTEL,
-                confidence = ConfidenceLevel.HIGH,
-                confidenceScore = 90,
-                supportingInfo = "OSM hotel match near $areaLabel",
-                usedOpenStreetMap = true
-            )
-        }
-
         val totalSpecific = houseCount + apartmentCount + hotelCount + commercialCount + otherCount
         if (totalSpecific == 0) {
-            if (hasLanduseCommercial) {
-                return DeliveryDestination(
-                    deliveryIndex = deliveryIndex,
-                    classification = PropertyClassification.COMMERCIAL,
-                    confidence = ConfidenceLevel.MEDIUM,
-                    confidenceScore = 68,
-                    supportingInfo = "OSM commercial/retail zone at $areaLabel",
-                    usedOpenStreetMap = true
-                )
-            }
-            if (labelHint != null) {
-                return labelHint.copy(deliveryIndex = deliveryIndex, usedOpenStreetMap = true)
-            }
             return DeliveryDestination(
                 deliveryIndex = deliveryIndex,
                 classification = PropertyClassification.UNKNOWN,
                 confidence = ConfidenceLevel.LOW,
                 confidenceScore = null,
-                supportingInfo = if (genericResidentialCount > 0) {
-                    "Generic residential tags at $areaLabel; tap pin for exact address"
-                } else {
-                    "Tap delivery pin on map to inspect exact address"
-                },
+                supportingInfo = "No building type details found at $areaLabel",
                 usedOpenStreetMap = true
             )
         }
@@ -677,75 +526,30 @@ class DestinationIntelligenceEngine(context: Context) {
         val ratio = topCount.toFloat() / totalSpecific.toFloat()
 
         return when {
-            topCount >= 3 && ratio >= 0.78f && genericResidentialCount <= topCount -> {
-                val score = (80 + (ratio * 14)).roundToInt().coerceAtMost(95)
-                DeliveryDestination(
-                    deliveryIndex = deliveryIndex,
-                    classification = topClass,
-                    confidence = ConfidenceLevel.HIGH,
-                    confidenceScore = score,
-                    supportingInfo = "$areaLabel • OSM ($topCount/$totalSpecific buildings)",
-                    usedOpenStreetMap = true
-                )
-            }
-            topCount >= 2 && ratio >= 0.60f && topCount > secondCount -> {
-                val score = (62 + (ratio * 16)).roundToInt().coerceAtMost(79)
-                DeliveryDestination(
-                    deliveryIndex = deliveryIndex,
-                    classification = topClass,
-                    confidence = ConfidenceLevel.MEDIUM,
-                    confidenceScore = score,
-                    supportingInfo = "$areaLabel • Likely ${topClass.name.lowercase()}",
-                    usedOpenStreetMap = true
-                )
-            }
-            topCount == 1 && secondCount == 0 && genericResidentialCount == 0 -> {
-                DeliveryDestination(
-                    deliveryIndex = deliveryIndex,
-                    classification = topClass,
-                    confidence = ConfidenceLevel.MEDIUM,
-                    confidenceScore = 66,
-                    supportingInfo = "$areaLabel • OSM ${topClass.name.lowercase()} tag",
-                    usedOpenStreetMap = true
-                )
-            }
-            labelHint != null && labelHint.classification == topClass -> {
-                labelHint.copy(
-                    deliveryIndex = deliveryIndex,
-                    confidence = ConfidenceLevel.MEDIUM,
-                    confidenceScore = 72,
-                    usedOpenStreetMap = true
-                )
-            }
-            else -> {
-                DeliveryDestination(
-                    deliveryIndex = deliveryIndex,
-                    classification = PropertyClassification.UNKNOWN,
-                    confidence = ConfidenceLevel.LOW,
-                    confidenceScore = null,
-                    supportingInfo = "Mixed property types at $areaLabel",
-                    usedOpenStreetMap = true
-                )
-            }
+            topCount >= 3 && ratio >= 0.75f -> DeliveryDestination(
+                deliveryIndex = deliveryIndex,
+                classification = topClass,
+                confidence = ConfidenceLevel.HIGH,
+                confidenceScore = (80 + (ratio * 14)).roundToInt().coerceAtMost(95),
+                supportingInfo = "$areaLabel • ($topCount/$totalSpecific buildings)",
+                usedOpenStreetMap = true
+            )
+            topCount >= 1 && ratio >= 0.60f && topCount > secondCount -> DeliveryDestination(
+                deliveryIndex = deliveryIndex,
+                classification = topClass,
+                confidence = ConfidenceLevel.MEDIUM,
+                confidenceScore = (64 + (ratio * 14)).roundToInt().coerceAtMost(79),
+                supportingInfo = "$areaLabel • Likely ${topClass.name.lowercase()}",
+                usedOpenStreetMap = true
+            )
+            else -> DeliveryDestination(
+                deliveryIndex = deliveryIndex,
+                classification = PropertyClassification.UNKNOWN,
+                confidence = ConfidenceLevel.LOW,
+                confidenceScore = null,
+                supportingInfo = "Mixed property types at $areaLabel",
+                usedOpenStreetMap = true
+            )
         }
     }
-
-    private fun classifySingleTagMap(tags: Map<String, String>): PropertyClassification {
-        val type = tags["type"]?.lowercase()
-        val cls = tags["class"]?.lowercase()
-        val building = tags["building"]?.lowercase()
-        val tourism = tags["tourism"]?.lowercase()
-
-        return when {
-            tourism == "hotel" || type == "hotel" || building == "hotel" -> PropertyClassification.HOTEL
-            building == "apartments" || type == "apartments" -> PropertyClassification.APARTMENT
-            building == "house" || building == "detached" -> PropertyClassification.HOUSE
-            building == "commercial" || building == "office" || cls == "shop" || cls == "commercial" ->
-                PropertyClassification.COMMERCIAL
-            else -> PropertyClassification.UNKNOWN
-        }
-    }
-
-    private fun mapOfNotNull(vararg pairs: Pair<String, String?>): Map<String, String> =
-        pairs.mapNotNull { (k, v) -> if (v != null) k to v else null }.toMap()
 }
