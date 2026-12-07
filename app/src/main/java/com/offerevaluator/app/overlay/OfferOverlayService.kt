@@ -421,7 +421,8 @@ class OfferOverlayService : Service() {
                                 evaluated = evaluated,
                                 bitmap = bitmap,
                                 visionText = visionText,
-                                overlayNormBox = overlayNormBox
+                                overlayNormBox = overlayNormBox,
+                                forceRefresh = forceManual
                             )
                         } else {
                             destinationState = null
@@ -470,33 +471,40 @@ class OfferOverlayService : Service() {
         evaluated: OfferResult,
         bitmap: Bitmap,
         visionText: Text,
-        overlayNormBox: NormalizedBox?
+        overlayNormBox: NormalizedBox?,
+        forceRefresh: Boolean = false
     ) {
         val signature = evaluated.offerSignature ?: return
-        if (destinationState?.offerSignature == signature) return
-
-        val cached = destinationEngine.getCached(signature)
-        if (cached != null) {
-            destinationState = DestinationIntelligenceState(
-                offerSignature = signature,
-                isLoading = false,
-                destinations = cached
-            )
-            return
-        }
-
-        // Set loading state immediately without blocking offer acceptance banner
-        destinationState = DestinationIntelligenceState(
-            offerSignature = signature,
-            isLoading = true
-        )
-
         val ocrContext = MapOcrExtractor.extract(
             visionText = visionText,
             bitmapWidth = bitmap.width,
             bitmapHeight = bitmap.height,
             overlayBox = overlayNormBox
         )
+
+        val tappedKey = ocrContext.tappedAddresses.joinToString(",") { it.text }
+        val evidenceKey = "$signature|$tappedKey"
+        if (!forceRefresh && destinationState?.evidenceKey == evidenceKey) return
+
+        if (!forceRefresh) {
+            val cached = destinationEngine.getCached(evidenceKey)
+            if (cached != null) {
+                destinationState = DestinationIntelligenceState(
+                    offerSignature = signature,
+                    evidenceKey = evidenceKey,
+                    isLoading = false,
+                    destinations = cached
+                )
+                return
+            }
+        }
+
+        destinationState = DestinationIntelligenceState(
+            offerSignature = signature,
+            evidenceKey = evidenceKey,
+            isLoading = true
+        )
+
         val pins = MapPinDetector.detectPins(
             bitmap = bitmap,
             overlayBox = overlayNormBox,
@@ -506,9 +514,11 @@ class OfferOverlayService : Service() {
 
         destinationEngine.analyzeAsync(
             offerSignature = signature,
+            evidenceKey = evidenceKey,
             orderCount = evaluated.orderCount,
             pins = pins,
-            ocrContext = ocrContext
+            ocrContext = ocrContext,
+            forceRefresh = forceRefresh
         ) { resultState ->
             handler.post {
                 if (!isServiceDestroyed && currentResult?.offerSignature == signature) {
