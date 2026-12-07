@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
@@ -25,6 +26,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.view.Gravity
 import android.view.WindowManager
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -45,11 +47,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -422,7 +428,8 @@ class OfferOverlayService : Service() {
                                 bitmap = bitmap,
                                 visionText = visionText,
                                 overlayNormBox = overlayNormBox,
-                                forceRefresh = forceManual
+                                forceRefresh = forceManual,
+                                geminiApiKey = thresholds.geminiApiKey
                             )
                         } else {
                             destinationState = null
@@ -472,7 +479,8 @@ class OfferOverlayService : Service() {
         bitmap: Bitmap,
         visionText: Text,
         overlayNormBox: NormalizedBox?,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        geminiApiKey: String = ""
     ) {
         val signature = evaluated.offerSignature ?: return
         val ocrContext = MapOcrExtractor.extract(
@@ -483,7 +491,8 @@ class OfferOverlayService : Service() {
         )
 
         val tappedKey = ocrContext.tappedAddresses.joinToString(",") { it.text }
-        val evidenceKey = "$signature|$tappedKey"
+        val hasAiKey = geminiApiKey.isNotBlank()
+        val evidenceKey = "$signature|$tappedKey|$hasAiKey"
         if (!forceRefresh && destinationState?.evidenceKey == evidenceKey) return
 
         if (!forceRefresh) {
@@ -518,7 +527,8 @@ class OfferOverlayService : Service() {
             orderCount = evaluated.orderCount,
             pins = pins,
             ocrContext = ocrContext,
-            forceRefresh = forceRefresh
+            forceRefresh = forceRefresh,
+            geminiApiKey = geminiApiKey
         ) { resultState ->
             handler.post {
                 if (!isServiceDestroyed && currentResult?.offerSignature == signature) {
@@ -548,7 +558,6 @@ class OfferOverlayService : Service() {
             style = Paint.Style.FILL
         }
 
-        // Mask the top status bar (clock & navigation pills like "0.3 mi")
         canvas.drawRect(0f, 0f, bitmap.width.toFloat(), bitmap.height * 0.038f, paint)
 
         val view = overlayView ?: return
@@ -811,7 +820,6 @@ private fun OverlayBannerCard(
                     }
                 }
 
-                // Informational Destination Intelligence (DoorDash only; never alters acceptance)
                 if (result.app == RideshareApp.DOORDASH && destinationState != null) {
                     Spacer(modifier = Modifier.height(8.dp))
                     DestinationIntelligenceSection(destinationState)
@@ -893,7 +901,7 @@ private fun DestinationIntelligenceSection(state: DestinationIntelligenceState) 
 
         if (state.isLoading) {
             Text(
-                text = "Analyzing map pin & OpenStreetMap...",
+                text = "Analyzing destination & aerial view...",
                 color = Color(0xFFE0E0E0),
                 style = MaterialTheme.typography.bodySmall
             )
@@ -932,6 +940,23 @@ private fun DestinationIntelligenceSection(state: DestinationIntelligenceState) 
                     color = Color(0xCCFFFFFF),
                     style = MaterialTheme.typography.labelSmall
                 )
+            }
+            dest.propertyImageJpeg?.let { jpeg ->
+                val thumb = remember(jpeg) {
+                    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.asImageBitmap()
+                }
+                if (thumb != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Image(
+                        bitmap = thumb,
+                        contentDescription = "Aerial view of destination",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(92.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                }
             }
         }
 
