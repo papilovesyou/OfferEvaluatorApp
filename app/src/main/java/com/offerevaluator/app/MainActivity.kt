@@ -162,6 +162,9 @@ private fun DoorDashSettingsScreen(
     var ddMileText by remember(savedThresholds) {
         mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerMile))
     }
+    var geminiKeyText by remember(savedThresholds) {
+    mutableStateOf(savedThresholds.geminiApiKey)
+        }
     var ddHourText by remember(savedThresholds) {
         mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerHour))
     }
