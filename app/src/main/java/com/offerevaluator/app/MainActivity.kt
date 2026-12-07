@@ -95,7 +95,6 @@ private fun OfferEvaluatorMainScreen() {
                 fontWeight = FontWeight.Bold
             )
 
-            // Top screen switcher: Home vs DoorDash Settings Screen
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -162,11 +161,11 @@ private fun DoorDashSettingsScreen(
     var ddMileText by remember(savedThresholds) {
         mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerMile))
     }
-    var geminiKeyText by remember(savedThresholds) {
-    mutableStateOf(savedThresholds.geminiApiKey)
-        }
     var ddHourText by remember(savedThresholds) {
         mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerHour))
+    }
+    var geminiKeyText by remember(savedThresholds) {
+        mutableStateOf(savedThresholds.geminiApiKey)
     }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
@@ -255,6 +254,24 @@ private fun DoorDashSettingsScreen(
                 )
             }
 
+            Text(
+                text = "Destination AI (Google AI Studio + Aerial Photo)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            OutlinedTextField(
+                value = geminiKeyText,
+                onValueChange = { geminiKeyText = it },
+                label = { Text("Google AI Studio (Gemini) API Key") },
+                placeholder = { Text("Paste key from aistudio.google.com") },
+                supportingText = {
+                    Text("Saved privately on your phone only. Enables AI Google Search + Satellite rooftop check.")
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -270,13 +287,15 @@ private fun DoorDashSettingsScreen(
                             val updated = savedThresholds.copy(
                                 doorDashMinOfferPayout = minPay,
                                 doorDashMinPerMile = ddMi,
-                                doorDashMinPerHour = ddHr
+                                doorDashMinPerHour = ddHr,
+                                geminiApiKey = geminiKeyText.trim()
                             )
                             ThresholdStore.save(context, updated)
                             onThresholdsUpdated(updated)
                             minPayoutText = formatDecimal(minPay)
                             ddMileText = formatDecimal(ddMi)
                             ddHourText = formatDecimal(ddHr)
+                            geminiKeyText = updated.geminiApiKey
                             statusMessage = "DoorDash settings saved ✓ (active immediately)"
                         } else {
                             statusMessage = "Please enter valid dollar-and-cent values."
@@ -378,10 +397,12 @@ private fun HomeDashboardScreen(
         }
     }
 
+    val aiStatus = if (savedThresholds.geminiApiKey.isNotBlank()) "Enabled ✓" else "Not set (tap DoorDash Settings)"
     Text(
         text = "Active Rules:\n" +
             "• DoorDash: ≥ $${formatDecimal(savedThresholds.doorDashMinOfferPayout)}/order (2× = $${formatDecimal(savedThresholds.doorDashMinOfferPayout * 2)}) • ≥ $${formatDecimal(savedThresholds.doorDashMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.doorDashMinPerHour)}/hr\n" +
-            "• Uber Black: ≥ $${formatDecimal(savedThresholds.uberMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.uberMinPerHour)}/hr",
+            "• Uber Black: ≥ $${formatDecimal(savedThresholds.uberMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.uberMinPerHour)}/hr\n" +
+            "• Destination AI: $aiStatus",
         style = MaterialTheme.typography.bodyMedium
     )
 
@@ -458,7 +479,7 @@ private fun HomeDashboardScreen(
                 onClick = onOpenDoorDashSettings,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Configure DoorDash Settings (Min $${formatDecimal(savedThresholds.doorDashMinOfferPayout)}/order) →")
+                Text("Configure DoorDash Settings & Gemini AI →")
             }
 
             Text("Uber Black Minimums", style = MaterialTheme.typography.labelLarge)
