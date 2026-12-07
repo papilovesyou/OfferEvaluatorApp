@@ -63,9 +63,17 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.offerevaluator.app.MainActivity
+import com.offerevaluator.app.destination.ConfidenceLevel
+import com.offerevaluator.app.destination.DestinationIntelligenceEngine
+import com.offerevaluator.app.destination.DestinationIntelligenceState
+import com.offerevaluator.app.destination.MapOcrExtractor
+import com.offerevaluator.app.destination.MapPinDetector
+import com.offerevaluator.app.destination.NormalizedBox
+import com.offerevaluator.app.destination.PropertyClassification
 import com.offerevaluator.app.evaluator.EvaluationStatus
 import com.offerevaluator.app.evaluator.OfferDeduplicator
 import com.offerevaluator.app.evaluator.OfferEvaluator
@@ -92,6 +100,8 @@ class OfferOverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var layoutParams: WindowManager.LayoutParams
+    private lateinit var destinationEngine: DestinationIntelligenceEngine
+
     private var overlayView: ComposeView? = null
     private var lifecycleOwner: OverlayLifecycleOwner? = null
 
@@ -111,6 +121,7 @@ class OfferOverlayService : Service() {
     private val isProcessingFrame = AtomicBoolean(false)
 
     private var currentResult by mutableStateOf<OfferResult?>(null)
+    private var destinationState by mutableStateOf<DestinationIntelligenceState?>(null)
     private var activeThresholds by mutableStateOf(OfferThresholds())
     private var autoScanEnabled by mutableStateOf(true)
     private var isBannerVisible by mutableStateOf(true)
@@ -133,6 +144,7 @@ class OfferOverlayService : Service() {
         super.onCreate()
         isServiceDestroyed = false
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        destinationEngine = DestinationIntelligenceEngine(this)
         activeThresholds = ThresholdStore.load(this)
         createNotificationChannel()
     }
@@ -155,7 +167,6 @@ class OfferOverlayService : Service() {
         }
 
         if (resultCode != Activity.RESULT_OK || resultData == null) {
-            // Revived via START_STICKY after low-memory kill: keep overlay alive in Paused mode
             startForegroundWithType(isMediaProjection = false)
             isProjectionActive = false
             setupOverlayWindow()
@@ -225,6 +236,7 @@ class OfferOverlayService : Service() {
                 MaterialTheme {
                     OverlayBannerCard(
                         result = currentResult,
+                        destinationState = destinationState,
                         thresholds = activeThresholds,
                         isBannerVisible = isBannerVisible,
                         autoScanEnabled = autoScanEnabled,
@@ -386,6 +398,7 @@ class OfferOverlayService : Service() {
         }
 
         try {
+            val overlayNormBox = getOverlayNormalizedBox()
             maskOverlayArea(bitmap)
 
             val inputImage = InputImage.fromBitmap(bitmap, 0)
@@ -403,13 +416,25 @@ class OfferOverlayService : Service() {
                             currentResult = evaluated
                             isBannerVisible = true
                         }
+                        if (evaluated.app == RideshareApp.DOORDASH) {
+                            triggerDestinationIntelligence(
+                                evaluated = evaluated,
+                                bitmap = bitmap,
+                                visionText = visionText,
+                                overlayNormBox = overlayNormBox
+                            )
+                        } else {
+                            destinationState = null
+                        }
                     } else if (forceManual) {
                         currentResult = evaluated
+                        destinationState = null
                         isBannerVisible = true
                     } else {
                         consecutiveNoOfferScans++
                         if (consecutiveNoOfferScans >= 3 && currentResult != null) {
                             currentResult = null
+                            destinationState = null
                             deduplicator.reset()
                         }
                     }
@@ -427,6 +452,7 @@ class OfferOverlayService : Service() {
                             status = EvaluationStatus.UNABLE_TO_EVALUATE,
                             errorMessage = "Could not read screen text. Try again."
                         )
+                        destinationState = null
                         isBannerVisible = true
                     }
                 }
@@ -438,6 +464,71 @@ class OfferOverlayService : Service() {
             bitmap.recycle()
             isProcessingFrame.set(false)
         }
+    }
+
+    private fun triggerDestinationIntelligence(
+        evaluated: OfferResult,
+        bitmap: Bitmap,
+        visionText: Text,
+        overlayNormBox: NormalizedBox?
+    ) {
+        val signature = evaluated.offerSignature ?: return
+        if (destinationState?.offerSignature == signature) return
+
+        val cached = destinationEngine.getCached(signature)
+        if (cached != null) {
+            destinationState = DestinationIntelligenceState(
+                offerSignature = signature,
+                isLoading = false,
+                destinations = cached
+            )
+            return
+        }
+
+        // Set loading state immediately without blocking offer acceptance banner
+        destinationState = DestinationIntelligenceState(
+            offerSignature = signature,
+            isLoading = true
+        )
+
+        val ocrContext = MapOcrExtractor.extract(
+            visionText = visionText,
+            bitmapWidth = bitmap.width,
+            bitmapHeight = bitmap.height,
+            overlayBox = overlayNormBox
+        )
+        val pins = MapPinDetector.detectPins(
+            bitmap = bitmap,
+            overlayBox = overlayNormBox,
+            excludedTextBoxes = ocrContext.excludedBoxes,
+            maxPins = (evaluated.orderCount + 1).coerceAtMost(4)
+        )
+
+        destinationEngine.analyzeAsync(
+            offerSignature = signature,
+            orderCount = evaluated.orderCount,
+            pins = pins,
+            ocrContext = ocrContext
+        ) { resultState ->
+            handler.post {
+                if (!isServiceDestroyed && currentResult?.offerSignature == signature) {
+                    destinationState = resultState
+                }
+            }
+        }
+    }
+
+    private fun getOverlayNormalizedBox(): NormalizedBox? {
+        val view = overlayView ?: return null
+        if (!view.isAttachedToWindow || view.width <= 0 || view.height <= 0) return null
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+        return NormalizedBox(
+            left = (loc[0].toFloat() / screenWidth).coerceIn(0f, 1f),
+            top = (loc[1].toFloat() / screenHeight).coerceIn(0f, 1f),
+            right = ((loc[0] + view.width).toFloat() / screenWidth).coerceIn(0f, 1f),
+            bottom = ((loc[1] + view.height).toFloat() / screenHeight).coerceIn(0f, 1f)
+        )
     }
 
     private fun maskOverlayArea(bitmap: Bitmap) {
@@ -575,6 +666,7 @@ class OfferOverlayService : Service() {
 @Composable
 private fun OverlayBannerCard(
     result: OfferResult?,
+    destinationState: DestinationIntelligenceState?,
     thresholds: OfferThresholds,
     isBannerVisible: Boolean,
     autoScanEnabled: Boolean,
@@ -625,15 +717,17 @@ private fun OverlayBannerCard(
         result?.status == EvaluationStatus.NOT_WORTH_IT -> Color(0xEEB71C1C)
         else -> Color(0xEE424242)
     }
-val orderSuffix = if (result != null && result.app == RideshareApp.DOORDASH && result.orderCount > 1) {
+
+    val orderSuffix = if (result != null && result.app == RideshareApp.DOORDASH && result.orderCount > 1) {
         " (${result.orderCount} orders)"
     } else {
         ""
     }
+
     val bannerTitle = when {
         !isProjectionActive -> "SCAN PAUSED"
-        result?.status == EvaluationStatus.WORTH_IT -> "WORTH IT — ${result.app.displayName}"
-        result?.status == EvaluationStatus.NOT_WORTH_IT -> "NOT WORTH IT — ${result.app.displayName}"
+        result?.status == EvaluationStatus.WORTH_IT -> "WORTH IT — ${result.app.displayName}$orderSuffix"
+        result?.status == EvaluationStatus.NOT_WORTH_IT -> "NOT WORTH IT — ${result.app.displayName}$orderSuffix"
         result?.status == EvaluationStatus.UNABLE_TO_EVALUATE -> "NO ACTIVE OFFER"
         else -> "WAITING FOR OFFER"
     }
@@ -706,6 +800,12 @@ val orderSuffix = if (result != null && result.app == RideshareApp.DOORDASH && r
                         }
                     }
                 }
+
+                // Informational Destination Intelligence (DoorDash only; never alters acceptance)
+                if (result.app == RideshareApp.DOORDASH && destinationState != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    DestinationIntelligenceSection(destinationState)
+                }
             } else {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
@@ -761,6 +861,76 @@ val orderSuffix = if (result != null && result.app == RideshareApp.DOORDASH && r
                     Text("Exit", color = Color.White)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DestinationIntelligenceSection(state: DestinationIntelligenceState) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0x44000000), RoundedCornerShape(8.dp))
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = "Destination Intelligence (Info Only)",
+            color = Color(0xCCFFFFFF),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold
+        )
+
+        if (state.isLoading) {
+            Text(
+                text = "Analyzing map pin & OpenStreetMap...",
+                color = Color(0xFFE0E0E0),
+                style = MaterialTheme.typography.bodySmall
+            )
+            return
+        }
+
+        val isMulti = state.destinations.size > 1
+        state.destinations.forEach { dest ->
+            if (isMulti) {
+                Text(
+                    text = "DELIVERY ${dest.deliveryIndex}",
+                    color = Color(0xFF93C5FD),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+            Text(
+                text = "Destination: ${dest.classification.name}",
+                color = Color.White,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Bold
+            )
+            if (dest.classification != PropertyClassification.UNKNOWN &&
+                dest.confidence != ConfidenceLevel.LOW &&
+                dest.confidenceScore != null
+            ) {
+                Text(
+                    text = "Confidence: ${dest.confidence.label} (${dest.confidenceScore}%)",
+                    color = Color(0xFFE0E0E0),
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+            dest.supportingInfo?.let { info ->
+                Text(
+                    text = info,
+                    color = Color(0xCCFFFFFF),
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+        }
+
+        if (state.destinations.any { it.usedOpenStreetMap }) {
+            Text(
+                text = "Data: © OpenStreetMap contributors",
+                color = Color(0x99FFFFFF),
+                style = MaterialTheme.typography.labelSmall
+            )
         }
     }
 }
