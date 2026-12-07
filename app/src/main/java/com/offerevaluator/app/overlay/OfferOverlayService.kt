@@ -30,14 +30,20 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,8 +64,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -102,6 +112,12 @@ class OfferOverlayService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val SCAN_INTERVAL_MS = 1200L
         private const val MAX_CAPTURE_WIDTH = 1200
+
+        private const val UI_PREFS = "offer_overlay_ui_prefs"
+        private const val KEY_CARD_WIDTH_DP = "card_width_dp"
+        private const val KEY_CARD_MAX_HEIGHT_DP = "card_max_height_dp"
+        private const val DEFAULT_CARD_WIDTH_DP = 300f
+        private const val DEFAULT_CARD_MAX_HEIGHT_DP = 340f
     }
 
     private lateinit var windowManager: WindowManager
@@ -134,6 +150,10 @@ class OfferOverlayService : Service() {
     private var isProjectionActive by mutableStateOf(false)
     private var consecutiveNoOfferScans = 0
 
+    private var cardWidthDp by mutableFloatStateOf(DEFAULT_CARD_WIDTH_DP)
+    private var cardMaxHeightDp by mutableFloatStateOf(DEFAULT_CARD_MAX_HEIGHT_DP)
+    private var isCompactMode by mutableStateOf(false)
+
     private val scanRunnable = object : Runnable {
         override fun run() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -152,7 +172,22 @@ class OfferOverlayService : Service() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         destinationEngine = DestinationIntelligenceEngine(this)
         activeThresholds = ThresholdStore.load(this)
+        loadSavedCardSize()
         createNotificationChannel()
+    }
+
+    private fun loadSavedCardSize() {
+        val prefs = getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+        cardWidthDp = prefs.getFloat(KEY_CARD_WIDTH_DP, DEFAULT_CARD_WIDTH_DP).coerceIn(210f, 380f)
+        cardMaxHeightDp = prefs.getFloat(KEY_CARD_MAX_HEIGHT_DP, DEFAULT_CARD_MAX_HEIGHT_DP).coerceIn(130f, 520f)
+    }
+
+    private fun saveCardSize() {
+        getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putFloat(KEY_CARD_WIDTH_DP, cardWidthDp)
+            .putFloat(KEY_CARD_MAX_HEIGHT_DP, cardMaxHeightDp)
+            .apply()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -247,6 +282,15 @@ class OfferOverlayService : Service() {
                         isBannerVisible = isBannerVisible,
                         autoScanEnabled = autoScanEnabled,
                         isProjectionActive = isProjectionActive,
+                        cardWidthDp = cardWidthDp,
+                        cardMaxHeightDp = cardMaxHeightDp,
+                        isCompactMode = isCompactMode,
+                        onToggleCompact = { isCompactMode = !isCompactMode },
+                        onResize = { dwDp, dhDp ->
+                            cardWidthDp = (cardWidthDp + dwDp).coerceIn(210f, 380f)
+                            cardMaxHeightDp = (cardMaxHeightDp + dhDp).coerceIn(130f, 520f)
+                            saveCardSize()
+                        },
                         onToggleAutoScan = { autoScanEnabled = !autoScanEnabled },
                         onManualScan = {
                             if (isProjectionActive) {
@@ -690,6 +734,11 @@ private fun OverlayBannerCard(
     isBannerVisible: Boolean,
     autoScanEnabled: Boolean,
     isProjectionActive: Boolean,
+    cardWidthDp: Float,
+    cardMaxHeightDp: Float,
+    isCompactMode: Boolean,
+    onToggleCompact: () -> Unit,
+    onResize: (Float, Float) -> Unit,
     onToggleAutoScan: () -> Unit,
     onManualScan: () -> Unit,
     onResumeCapture: () -> Unit,
@@ -698,6 +747,7 @@ private fun OverlayBannerCard(
     onStopService: () -> Unit,
     onDrag: (Float, Float) -> Unit
 ) {
+    val density = LocalDensity.current
     val dragModifier = Modifier.pointerInput(Unit) {
         detectDragGestures { change, dragAmount ->
             change.consume()
@@ -751,133 +801,249 @@ private fun OverlayBannerCard(
         else -> "WAITING FOR OFFER"
     }
 
+    // Compact Mini Strip (leaves almost the entire DoorDash map open for tapping pins)
+    if (isCompactMode) {
+        Surface(
+            modifier = dragModifier
+                .width(275.dp)
+                .padding(horizontal = 4.dp),
+            shape = RoundedCornerShape(14.dp),
+            color = bannerColor,
+            shadowElevation = 8.dp
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = bannerTitle,
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onToggleCompact,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) {
+                        Text("Full", color = Color(0xFF93C5FD), fontSize = 11.sp)
+                    }
+                    TextButton(
+                        onClick = onHideBanner,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) {
+                        Text("Hide", color = Color.White, fontSize = 11.sp)
+                    }
+                }
+
+                if (!isProjectionActive) {
+                    TextButton(
+                        onClick = onResumeCapture,
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Text("Tap to Resume Scan", color = Color(0xFFFEF3C7), fontSize = 12.sp)
+                    }
+                } else if (result != null && result.status != EvaluationStatus.UNABLE_TO_EVALUATE) {
+                    val destBadge = destinationState?.destinations?.firstOrNull()?.let { d ->
+                        if (d.classification != PropertyClassification.UNKNOWN) " • ${d.classification.name}" else ""
+                    } ?: ""
+                    Text(
+                        text = "${result.formattedPayout()} • ${result.formattedMiles()} • ${result.formattedDollarsPerMile()} • ${result.formattedDollarsPerHour()}$destBadge",
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2
+                    )
+                } else {
+                    Text(
+                        text = "Tap pin on map, or tap Full",
+                        color = Color(0xFFE0E0E0),
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val isNarrow = cardWidthDp < 255f
+
     Surface(
         modifier = dragModifier
-            .widthIn(min = 300.dp, max = 360.dp)
-            .padding(horizontal = 8.dp),
+            .width(cardWidthDp.dp)
+            .heightIn(min = 115.dp, max = cardMaxHeightDp.dp)
+            .padding(horizontal = 4.dp),
         shape = RoundedCornerShape(16.dp),
         color = bannerColor,
         shadowElevation = 10.dp
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 22.dp)
             ) {
-                Text(
-                    text = bannerTitle,
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.ExtraBold
-                )
-                TextButton(onClick = onHideBanner) {
-                    Text("Hide", color = Color.White)
-                }
-            }
-
-            if (!isProjectionActive) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Screen capture paused (usually after screen lock). Tap Resume below without leaving your driver app.",
-                    color = Color(0xFFFEF3C7),
-                    style = MaterialTheme.typography.bodySmall
-                )
-            } else if (result != null && result.status != EvaluationStatus.UNABLE_TO_EVALUATE) {
-                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    MetricItem("Payout", result.formattedPayout())
-                    MetricItem("Distance", result.formattedMiles())
-                    MetricItem("Time", result.formattedMinutes())
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    MetricItem("$/Mile", result.formattedDollarsPerMile())
-                    MetricItem("$/Hour", result.formattedDollarsPerHour())
-                }
-                if (result.failedThresholds.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color(0x44000000), RoundedCornerShape(8.dp))
-                            .padding(8.dp)
+                    Text(
+                        text = bannerTitle,
+                        color = Color.White,
+                        style = if (isNarrow) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onToggleCompact,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                     ) {
-                        result.failedThresholds.forEach { reason ->
-                            Text(
-                                text = "• $reason",
-                                color = Color(0xFFFFCDD2),
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                        Text("Mini", color = Color(0xFF93C5FD), fontSize = 12.sp)
+                    }
+                    TextButton(
+                        onClick = onHideBanner,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) {
+                        Text("Hide", color = Color.White, fontSize = 12.sp)
+                    }
+                }
+
+                if (!isProjectionActive) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Screen capture paused (usually after screen lock). Tap Resume below without leaving your driver app.",
+                        color = Color(0xFFFEF3C7),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else if (result != null && result.status != EvaluationStatus.UNABLE_TO_EVALUATE) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        MetricItem("Payout", result.formattedPayout())
+                        MetricItem("Distance", result.formattedMiles())
+                        MetricItem("Time", result.formattedMinutes())
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        MetricItem("$/Mile", result.formattedDollarsPerMile())
+                        MetricItem("$/Hour", result.formattedDollarsPerHour())
+                    }
+                    if (result.failedThresholds.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0x44000000), RoundedCornerShape(8.dp))
+                                .padding(6.dp)
+                        ) {
+                            result.failedThresholds.forEach { reason ->
+                                Text(
+                                    text = "• $reason",
+                                    color = Color(0xFFFFCDD2),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
-                }
 
-                if (result.app == RideshareApp.DOORDASH && destinationState != null) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    DestinationIntelligenceSection(destinationState)
-                }
-            } else {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = if (result?.status == EvaluationStatus.UNABLE_TO_EVALUATE) {
-                        "No active DoorDash or Uber Black offer detected."
-                    } else {
-                        "Switch to your driver app; offers are scanned automatically."
-                    },
-                    color = Color(0xFFE0E0E0),
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = thresholds.summaryText(),
-                    color = Color(0xFFBDBDBD),
-                    style = MaterialTheme.typography.labelSmall
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (!isProjectionActive) {
-                    Button(
-                        onClick = onResumeCapture,
-                        modifier = Modifier.weight(2f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0x55FFFFFF))
-                    ) {
-                        Text("Resume Scan", color = Color.White, fontWeight = FontWeight.Bold)
+                    if (result.app == RideshareApp.DOORDASH && destinationState != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        DestinationIntelligenceSection(destinationState)
                     }
                 } else {
-                    Button(
-                        onClick = onManualScan,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF))
-                    ) {
-                        Text("Scan Now", color = Color.White)
-                    }
-                    Button(
-                        onClick = onToggleAutoScan,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF))
-                    ) {
-                        Text(if (autoScanEnabled) "Auto: ON" else "Auto: OFF", color = Color.White)
-                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (result?.status == EvaluationStatus.UNABLE_TO_EVALUATE) {
+                            "No active DoorDash or Uber Black offer detected."
+                        } else {
+                            "Switch to your driver app; offers are scanned automatically."
+                        },
+                        color = Color(0xFFE0E0E0),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = thresholds.summaryText(),
+                        color = Color(0xFFBDBDBD),
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 }
-                Button(
-                    onClick = onStopService,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0x55000000))
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("Exit", color = Color.White)
+                    if (!isProjectionActive) {
+                        Button(
+                            onClick = onResumeCapture,
+                            modifier = Modifier.weight(2f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0x55FFFFFF))
+                        ) {
+                            Text("Resume Scan", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    } else {
+                        Button(
+                            onClick = onManualScan,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF))
+                        ) {
+                            Text("Scan", color = Color.White, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = onToggleAutoScan,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF))
+                        ) {
+                            Text(if (autoScanEnabled) "Auto:ON" else "Auto:OFF", color = Color.White, fontSize = 12.sp)
+                        }
+                    }
+                    Button(
+                        onClick = onStopService,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0x55000000))
+                    ) {
+                        Text("Exit", color = Color.White, fontSize = 12.sp)
+                    }
                 }
+            }
+
+            // Bottom-right drag-to-resize grip
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(28.dp)
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            onResize(dragAmount.x / density.density, dragAmount.y / density.density)
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "↘",
+                    color = Color(0xCCFFFFFF),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     }
@@ -953,7 +1119,7 @@ private fun DestinationIntelligenceSection(state: DestinationIntelligenceState) 
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(92.dp)
+                            .height(82.dp)
                             .clip(RoundedCornerShape(8.dp))
                     )
                 }
