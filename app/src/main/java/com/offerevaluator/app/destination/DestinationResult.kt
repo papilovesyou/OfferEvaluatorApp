@@ -43,6 +43,7 @@ data class PinCandidate(
 
 data class MapOcrContext(
     val mapLabels: List<MapLabel>,
+    val tappedAddresses: List<MapLabel>,
     val storeAddress: String?,
     val cityStateAnchor: String?,
     val excludedBoxes: List<NormalizedBox>
@@ -59,6 +60,7 @@ data class DeliveryDestination(
 
 data class DestinationIntelligenceState(
     val offerSignature: String,
+    val evidenceKey: String = offerSignature,
     val isLoading: Boolean,
     val destinations: List<DeliveryDestination> = emptyList()
 )
