@@ -46,6 +46,7 @@ class DestinationIntelligenceEngine(context: Context) {
         pins: List<PinCandidate>,
         ocrContext: MapOcrContext,
         forceRefresh: Boolean = false,
+        geminiApiKey: String = "",
         onResult: (DestinationIntelligenceState) -> Unit
     ) {
         if (!forceRefresh) {
@@ -62,7 +63,7 @@ class DestinationIntelligenceEngine(context: Context) {
             }
         }
 
-        // Fast path (0ms, zero network): Wait until user taps a pin on the map to show the address pill
+        // Fast path (0ms, zero network): wait until user taps a delivery pin on the map
         if (ocrContext.tappedAddresses.isEmpty()) {
             val count = orderCount.coerceIn(1, 4)
             val prompt = (1..count).map { idx ->
@@ -87,7 +88,7 @@ class DestinationIntelligenceEngine(context: Context) {
 
         executor.execute {
             val destinations = try {
-                classifyAllTappedDeliveries(orderCount, ocrContext)
+                classifyAllTappedDeliveries(orderCount, ocrContext, geminiApiKey)
             } catch (_: Exception) {
                 (1..orderCount).map { idx ->
                     DeliveryDestination(
@@ -117,13 +118,14 @@ class DestinationIntelligenceEngine(context: Context) {
 
     private fun classifyAllTappedDeliveries(
         orderCount: Int,
-        ocrContext: MapOcrContext
+        ocrContext: MapOcrContext,
+        geminiApiKey: String
     ): List<DeliveryDestination> {
         val count = orderCount.coerceIn(1, 4)
         val anchor = resolveRegionAnchor(ocrContext)
 
         val tappedResults = ocrContext.tappedAddresses.mapIndexed { idx, tappedAddr ->
-            classifyTappedAddress(idx + 1, tappedAddr, anchor, ocrContext)
+            classifyTappedAddress(idx + 1, tappedAddr, anchor, ocrContext, geminiApiKey)
         }
 
         if (count == 1) {
@@ -157,11 +159,12 @@ class DestinationIntelligenceEngine(context: Context) {
         deliveryIndex: Int,
         tappedAddress: MapLabel,
         regionAnchor: Pair<Double, Double>?,
-        ocrContext: MapOcrContext
+        ocrContext: MapOcrContext,
+        geminiApiKey: String
     ): DeliveryDestination {
         val fullAddrText = tappedAddress.text
 
-        // Instant local match if Apt / Unit / # is directly in the tapped address
+        // Instant match if Apt / Unit / # is directly in the tapped address
         if (APT_ADDRESS_INDICATOR_REGEX.containsMatchIn(fullAddrText)) {
             return DeliveryDestination(
                 deliveryIndex = deliveryIndex,
@@ -177,7 +180,6 @@ class DestinationIntelligenceEngine(context: Context) {
             .trim()
         val houseNumber = baseStreetQuery.substringBefore(" ").trim()
 
-        // Fast Google Geocoder + Photon lookup (~200-400ms total)
         var matches = osmClient.geocodeAddressFast(
             streetQuery = baseStreetQuery,
             anchorLat = regionAnchor?.first,
@@ -219,7 +221,35 @@ class DestinationIntelligenceEngine(context: Context) {
 
         val shortDisplay = primary.displayName.split(",").take(2).joinToString(",").trim()
 
-        // Check if Photon already returned a clear building/POI tag (avoids extra Overpass wait!)
+        // 1. Fetch free zoom-18 Esri aerial satellite tile with red marker dot on target roof
+        val satelliteJpeg = geminiClient.fetchMarkedSatelliteJpeg(primary.lat, primary.lon)
+
+        // 2. If user entered their Google AI Studio key, run Gemini Search + Satellite Vision
+        if (geminiApiKey.isNotBlank()) {
+            val aiResult = geminiClient.classifyAddress(
+                fullAddress = primary.displayName.ifBlank { fullAddrText },
+                satelliteJpeg = satelliteJpeg,
+                geminiApiKey = geminiApiKey
+            )
+            if (aiResult != null && aiResult.classification != PropertyClassification.UNKNOWN) {
+                val confLevel = when {
+                    aiResult.confidence >= 80 -> ConfidenceLevel.HIGH
+                    aiResult.confidence >= 55 -> ConfidenceLevel.MEDIUM
+                    else -> ConfidenceLevel.LOW
+                }
+                return DeliveryDestination(
+                    deliveryIndex = deliveryIndex,
+                    classification = aiResult.classification,
+                    confidence = confLevel,
+                    confidenceScore = if (confLevel != ConfidenceLevel.LOW) aiResult.confidence else null,
+                    supportingInfo = "$shortDisplay • ${aiResult.reason}",
+                    usedOpenStreetMap = false,
+                    propertyImageJpeg = satelliteJpeg
+                )
+            }
+        }
+
+        // 3. Fallback to Photon direct tags
         val photonDirect = classifyExactBuildingTags(primary.extratags)
         if (photonDirect != PropertyClassification.UNKNOWN) {
             val tagDetail = primary.extratags["name"] ?: primary.osmType ?: primary.osmClass ?: "matched"
@@ -229,11 +259,12 @@ class DestinationIntelligenceEngine(context: Context) {
                 confidence = ConfidenceLevel.HIGH,
                 confidenceScore = 90,
                 supportingInfo = "$shortDisplay • $tagDetail",
-                usedOpenStreetMap = true
+                usedOpenStreetMap = true,
+                propertyImageJpeg = satelliteJpeg
             )
         }
 
-        // Fast Overpass query around the exact Google Geocoder rooftop point
+        // 4. Fallback to fast Overpass building + footprint + parking analysis
         val nearbyElements = osmClient.queryNearbyBuildings(primary.lat, primary.lon, 140)
         return evaluateExactAddressAndOsm(
             deliveryIndex = deliveryIndex,
@@ -241,7 +272,7 @@ class DestinationIntelligenceEngine(context: Context) {
             houseNumber = houseNumber,
             geocodeMatches = matches,
             elements = nearbyElements
-        )
+        ).copy(propertyImageJpeg = satelliteJpeg)
     }
 
     private fun evaluateExactAddressAndOsm(
@@ -293,7 +324,6 @@ class DestinationIntelligenceEngine(context: Context) {
             }
         }
 
-        // Physical footprint + parking lot + residential street + multi-address clustering analysis
         val footprintResult = inferFromBuildingFootprintAndContext(
             deliveryIndex = deliveryIndex,
             shortDisplay = shortDisplay.ifBlank { addressText },
@@ -326,7 +356,6 @@ class DestinationIntelligenceEngine(context: Context) {
         val hasResidentialLanduse = landuseTags.any { it == "residential" }
         val isResidentialStreet = highwayTags.any { it == "residential" || it == "living_street" }
 
-        // Apartment complexes & shopping centers have parking lots/aisles; detached houses do not
         val hasNearbyParkingLot = allElements.any { el ->
             val isParking = el.tags["amenity"]?.lowercase() == "parking" ||
                 el.tags["service"]?.lowercase() == "parking_aisle"
@@ -385,8 +414,6 @@ class DestinationIntelligenceEngine(context: Context) {
                 )
             }
 
-            // Apartment indicators: 3+ street numbers on one building, OR large residential footprint (>= 650 m²),
-            // OR residential building next to a parking lot/aisle
             (distinctCloseHouseNumbers >= 3 && !hasCommercialLanduse) ||
                 (area != null && area >= 650.0 && !hasCommercialLanduse) ||
                 (hasNearbyParkingLot && !hasCommercialLanduse && nearbyBusinessCount == 0 && (hasResidentialLanduse || largeMultiUnitCount >= 1)) -> {
@@ -405,7 +432,6 @@ class DestinationIntelligenceEngine(context: Context) {
                 )
             }
 
-            // Detached House indicators: small footprint (60-480 m², < 30m), single address, no parking lot, residential street/block
             area != null && area in 60.0..480.0 && (maxDim == null || maxDim < 30.0) &&
                 distinctCloseHouseNumbers <= 1 && nearbyBusinessCount == 0 && !hasNearbyParkingLot &&
                 (isResidentialStreet || hasResidentialLanduse || smallDetachedCount >= 2) -> {
@@ -419,7 +445,6 @@ class DestinationIntelligenceEngine(context: Context) {
                 )
             }
 
-            // Residential street surrounded by detached footprints even if this exact house wasn't traced
             area == null && (isResidentialStreet || hasResidentialLanduse) &&
                 smallDetachedCount >= 3 && largeMultiUnitCount == 0 && !hasNearbyParkingLot && nearbyBusinessCount == 0 -> {
                 DeliveryDestination(
