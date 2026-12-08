@@ -418,10 +418,17 @@ class OfferOverlayService : Service() {
 
                     if (isValidOffer) {
                         consecutiveNoOfferScans = 0
-                        if (deduplicator.shouldEmit(evaluated) || forceManual || appSwitched) {
-                            currentResult = evaluated
-                            isBannerVisible = true
+                        val isSameActiveOffer = currentResult?.offerSignature != null &&
+                            currentResult?.offerSignature == evaluated.offerSignature
+
+                        // Keep the banner completely static for the same active offer (and don't re-open if hidden)
+                        if (!isSameActiveOffer || forceManual || appSwitched) {
+                            if (deduplicator.shouldEmit(evaluated) || forceManual || appSwitched || !isSameActiveOffer) {
+                                currentResult = evaluated
+                                isBannerVisible = true
+                            }
                         }
+
                         if (evaluated.app == RideshareApp.DOORDASH) {
                             triggerDestinationIntelligence(
                                 evaluated = evaluated,
@@ -440,7 +447,7 @@ class OfferOverlayService : Service() {
                         isBannerVisible = true
                     } else {
                         consecutiveNoOfferScans++
-                        if (consecutiveNoOfferScans >= 3 && currentResult != null) {
+                        if (consecutiveNoOfferScans >= 6 && currentResult != null) {
                             currentResult = null
                             destinationState = null
                             deduplicator.reset()
@@ -483,6 +490,17 @@ class OfferOverlayService : Service() {
         geminiApiKey: String = ""
     ) {
         val signature = evaluated.offerSignature ?: return
+        val existingState = destinationState
+        val alreadyResolvedForOffer = existingState != null &&
+            existingState.offerSignature == signature &&
+            !existingState.isLoading &&
+            existingState.destinations.any { it.classification != PropertyClassification.UNKNOWN }
+
+        // Keep single-order resolved destinations static while zooming/panning
+        if (!forceRefresh && evaluated.orderCount <= 1 && alreadyResolvedForOffer) {
+            return
+        }
+
         val ocrContext = MapOcrExtractor.extract(
             visionText = visionText,
             bitmapWidth = bitmap.width,
@@ -490,10 +508,33 @@ class OfferOverlayService : Service() {
             overlayBox = overlayNormBox
         )
 
+        // While zooming/panning, if the tapped address temporarily disappears from view, keep existing result static
+        if (!forceRefresh && existingState?.offerSignature == signature && ocrContext.tappedAddresses.isEmpty()) {
+            if (existingState.isLoading || alreadyResolvedForOffer) {
+                return
+            }
+        }
+
+        // Ignore minor OCR character flicker on the same house number while zooming
+        if (!forceRefresh && alreadyResolvedForOffer && ocrContext.tappedAddresses.isNotEmpty()) {
+            val newHouseNumbers = ocrContext.tappedAddresses
+                .map { it.text.substringBefore(" ").trim() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val prevTappedText = existingState?.evidenceKey?.substringAfter("|")?.substringBefore("|") ?: ""
+            val prevHouseNumbers = prevTappedText.split(",")
+                .map { it.trim().substringBefore(" ").trim() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            if (newHouseNumbers.isNotEmpty() && prevHouseNumbers.containsAll(newHouseNumbers)) {
+                return
+            }
+        }
+
         val tappedKey = ocrContext.tappedAddresses.joinToString(",") { it.text }
         val hasAiKey = geminiApiKey.isNotBlank()
         val evidenceKey = "$signature|$tappedKey|$hasAiKey"
-        if (!forceRefresh && destinationState?.evidenceKey == evidenceKey) return
+        if (!forceRefresh && existingState?.evidenceKey == evidenceKey) return
 
         if (!forceRefresh) {
             val cached = destinationEngine.getCached(evidenceKey)
