@@ -284,7 +284,28 @@ class DestinationIntelligenceEngine(context: Context) {
     ): DeliveryDestination {
         val primary = geocodeMatches.first()
         val shortDisplay = primary.displayName.split(",").take(2).joinToString(",").trim()
-
+// Always prioritize hotel POIs/buildings within 90m so hotels in commercial zones aren't labeled COMMERCIAL
+        val hotelElement = elements.firstOrNull { el ->
+            val isHotelTag = el.tags["tourism"]?.lowercase() in setOf("hotel", "motel") ||
+                el.tags["building"]?.lowercase() == "hotel" ||
+                HOTEL_LABEL_REGEX.containsMatchIn(el.tags["name"] ?: "")
+            if (!isHotelTag) return@firstOrNull false
+            val dLat = el.lat?.let { (it - primary.lat) * 111_000.0 } ?: return@firstOrNull true
+            val dLon = el.lon?.let { (it - primary.lon) * 111_000.0 * cos(Math.toRadians(primary.lat)) } ?: return@firstOrNull true
+            hypot(dLat, dLon) <= 90.0
+        }
+        if (hotelElement != null || HOTEL_LABEL_REGEX.containsMatchIn(primary.displayName)) {
+            val hotelName = hotelElement?.tags?.get("name") ?: "Hotel"
+            return DeliveryDestination(
+                deliveryIndex = deliveryIndex,
+                classification = PropertyClassification.HOTEL,
+                confidence = ConfidenceLevel.HIGH,
+                confidenceScore = 92,
+                supportingInfo = "$shortDisplay • $hotelName",
+                usedOpenStreetMap = true
+            )
+        }
+        
         val exactAddressElements = elements.filter { el ->
             el.tags["addr:housenumber"]?.equals(houseNumber, ignoreCase = true) == true
         }
