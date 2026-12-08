@@ -23,8 +23,8 @@ class DestinationIntelligenceEngine(context: Context) {
             """\b(?:ste|suite)\b""",
             RegexOption.IGNORE_CASE
         )
-        private val HOTEL_LABEL_REGEX = Regex(
-            """\b(hotel|inn|suites|marriott|hilton|hyatt|hampton|westin|sheraton|holiday\s*inn|motel|resort|lodge)\b""",
+     private val HOTEL_LABEL_REGEX = Regex(
+            """\b(hotel|inn|suites|marriott|courtyard|fairfield|springhill|residence\s*inn|hilton|homewood|home2|embassy|doubletree|hyatt|hampton|westin|sheraton|holiday\s*inn|crowne|motel|resort|lodge|la\s*quinta|best\s*western|extended\s*stay|studio\s*6|wyndham|radisson|days\s*inn|super\s*8)\b""",
             RegexOption.IGNORE_CASE
         )
         private val APARTMENT_LABEL_REGEX = Regex(
