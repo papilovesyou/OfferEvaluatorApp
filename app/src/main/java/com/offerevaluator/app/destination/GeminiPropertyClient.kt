@@ -94,19 +94,19 @@ class GeminiPropertyClient {
         val key = geminiApiKey.trim()
         if (key.isBlank()) return null
 
-        val prompt = """
+val prompt = """
             Identify the property type for US delivery address: "$fullAddress".
-            Use Google Search (Zillow, Apartments.com, Redfin, business listings) AND the attached aerial satellite image (the red dot marks the target building).
+            FIRST check Google Search to see if this address is a hotel/motel/extended-stay (e.g. Marriott, Courtyard, Hilton, Homewood Suites, Holiday Inn, Best Western), an apartment/condo complex, a commercial business/office, or a single-family house. Also inspect the attached aerial photo (red dot marks target roof).
             Classify into EXACTLY ONE category:
             - HOUSE: single-family detached house, duplex, or townhouse
             - APARTMENT: apartment building, apartment complex, multi-unit building, or condo
-            - HOTEL: hotel, motel, or inn
-            - COMMERCIAL: office, retail store, shopping plaza, restaurant, or warehouse
+            - HOTEL: any hotel, motel, inn, or extended-stay lodging (NEVER classify a hotel as COMMERCIAL)
+            - COMMERCIAL: office, retail store, shopping plaza, restaurant, or warehouse (non-lodging)
             - OTHER: school, church, hospital, or government building
             - UNKNOWN: cannot determine reliably
 
             Respond ONLY with valid JSON:
-            {"classification":"APARTMENT","confidence":92,"reason":"Brief 4-8 word reason"}
+            {"classification":"HOTEL","confidence":94,"reason":"Brief 4-8 word reason"}
         """.trimIndent()
 
         // Try with Google Search + satellite image first; if 400/unsupported, fall back to Google Search text-only
