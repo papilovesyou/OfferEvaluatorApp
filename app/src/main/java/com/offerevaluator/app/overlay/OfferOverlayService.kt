@@ -420,13 +420,15 @@ class OfferOverlayService : Service() {
                         consecutiveNoOfferScans = 0
                         val isSameActiveOffer = currentResult?.offerSignature != null &&
                             currentResult?.offerSignature == evaluated.offerSignature
+                        val warningChanged = currentResult?.distanceWarningMessage != evaluated.distanceWarningMessage
 
-                        // Keep the banner completely static for the same active offer (and don't re-open if hidden)
                         if (!isSameActiveOffer || forceManual || appSwitched) {
                             if (deduplicator.shouldEmit(evaluated) || forceManual || appSwitched || !isSameActiveOffer) {
                                 currentResult = evaluated
                                 isBannerVisible = true
                             }
+                        } else if (warningChanged) {
+                            currentResult = evaluated
                         }
 
                         if (evaluated.app == RideshareApp.DOORDASH) {
@@ -496,7 +498,6 @@ class OfferOverlayService : Service() {
             !existingState.isLoading &&
             existingState.destinations.any { it.classification != PropertyClassification.UNKNOWN }
 
-        // Keep single-order resolved destinations static while zooming/panning
         if (!forceRefresh && evaluated.orderCount <= 1 && alreadyResolvedForOffer) {
             return
         }
@@ -508,14 +509,12 @@ class OfferOverlayService : Service() {
             overlayBox = overlayNormBox
         )
 
-        // While zooming/panning, if the tapped address temporarily disappears from view, keep existing result static
         if (!forceRefresh && existingState?.offerSignature == signature && ocrContext.tappedAddresses.isEmpty()) {
             if (existingState.isLoading || alreadyResolvedForOffer) {
                 return
             }
         }
 
-        // Ignore minor OCR character flicker on the same house number while zooming
         if (!forceRefresh && alreadyResolvedForOffer && ocrContext.tappedAddresses.isNotEmpty()) {
             val newHouseNumbers = ocrContext.tappedAddresses
                 .map { it.text.substringBefore(" ").trim() }
@@ -858,6 +857,33 @@ private fun OverlayBannerCard(
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
+                    }
+                }
+
+                // Yellow Warning-Only Banner when DoorDash offer exceeds configured maximum distance
+                if (result.app == RideshareApp.DOORDASH &&
+                    result.exceedsMaxDistance &&
+                    !result.distanceWarningMessage.isNullOrBlank()
+                ) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFFFACC15), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = "DISTANCE WARNING:",
+                            color = Color(0xFF1F2937),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = result.distanceWarningMessage,
+                            color = Color(0xFF111827),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
 
