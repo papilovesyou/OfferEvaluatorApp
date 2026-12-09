@@ -29,7 +29,9 @@ data class OfferResult(
     val offerSignature: String? = null,
     val ocrPreview: String? = null,
     val orderCount: Int = 1,
-    val requiredMinPayout: Double? = null
+    val requiredMinPayout: Double? = null,
+    val exceedsMaxDistance: Boolean = false,
+    val distanceWarningMessage: String? = null
 ) {
     fun formattedPayout(): String = payout?.let { String.format(Locale.US, "$%.2f", it) } ?: "--"
     fun formattedMiles(): String = totalMiles?.let { String.format(Locale.US, "%.2f mi", it) } ?: "--"
