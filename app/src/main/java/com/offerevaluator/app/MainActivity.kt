@@ -14,6 +14,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -32,12 +34,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -55,6 +61,7 @@ import com.offerevaluator.app.overlay.OfferOverlayService
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private enum class AppScreen {
     HOME,
@@ -164,6 +171,17 @@ private fun DoorDashSettingsScreen(
     var ddHourText by remember(savedThresholds) {
         mutableStateOf(formatDecimal(savedThresholds.doorDashMinPerHour))
     }
+    var maxDistanceEnabled by remember(savedThresholds) {
+        mutableStateOf(savedThresholds.doorDashMaxDistanceEnabled)
+    }
+    var maxDistanceMiles by remember(savedThresholds) {
+        mutableIntStateOf(
+            savedThresholds.doorDashMaxDistanceMiles.coerceIn(
+                OfferEvaluator.DOORDASH_MIN_DISTANCE_LIMIT_MILES,
+                OfferEvaluator.DOORDASH_MAX_DISTANCE_LIMIT_MILES
+            )
+        )
+    }
     var geminiKeyText by remember(savedThresholds) {
         mutableStateOf(savedThresholds.geminiApiKey)
     }
@@ -219,10 +237,6 @@ private fun DoorDashSettingsScreen(
                     Text("• 1 order: ≥ $${formatDecimal(previewPayout)}")
                     Text("• 2 orders combined: ≥ $${formatDecimal(previewPayout * 2)}")
                     Text("• 3 orders combined: ≥ $${formatDecimal(previewPayout * 3)}")
-                    Text(
-                        text = "Any offer below its combined minimum will display NOT WORTH IT.",
-                        style = MaterialTheme.typography.bodySmall
-                    )
                 }
             }
 
@@ -252,6 +266,100 @@ private fun DoorDashSettingsScreen(
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
+            }
+
+            // Dedicated Maximum Distance Rule Card
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Maximum Distance Rule",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Behavior: Warning Only (Yellow)",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(
+                            checked = maxDistanceEnabled,
+                            onCheckedChange = { maxDistanceEnabled = it }
+                        )
+                    }
+
+                    Text(
+                        text = if (maxDistanceEnabled) {
+                            "Maximum Offer Distance: $maxDistanceMiles miles"
+                        } else {
+                            "Distance warning disabled (set at $maxDistanceMiles miles)"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    Slider(
+                        value = maxDistanceMiles.toFloat(),
+                        onValueChange = {
+                            maxDistanceMiles = it.roundToInt().coerceIn(
+                                OfferEvaluator.DOORDASH_MIN_DISTANCE_LIMIT_MILES,
+                                OfferEvaluator.DOORDASH_MAX_DISTANCE_LIMIT_MILES
+                            )
+                        },
+                        valueRange = OfferEvaluator.DOORDASH_MIN_DISTANCE_LIMIT_MILES.toFloat()..
+                            OfferEvaluator.DOORDASH_MAX_DISTANCE_LIMIT_MILES.toFloat(),
+                        steps = 14, // Exact 1-mile steps from 5 to 20
+                        enabled = maxDistanceEnabled
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                if (maxDistanceMiles > OfferEvaluator.DOORDASH_MIN_DISTANCE_LIMIT_MILES) {
+                                    maxDistanceMiles--
+                                }
+                            },
+                            enabled = maxDistanceEnabled &&
+                                maxDistanceMiles > OfferEvaluator.DOORDASH_MIN_DISTANCE_LIMIT_MILES
+                        ) {
+                            Text("− 1 mi")
+                        }
+                        Text("5 – 20 mi (1 mi steps)", style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(
+                            onClick = {
+                                if (maxDistanceMiles < OfferEvaluator.DOORDASH_MAX_DISTANCE_LIMIT_MILES) {
+                                    maxDistanceMiles++
+                                }
+                            },
+                            enabled = maxDistanceEnabled &&
+                                maxDistanceMiles < OfferEvaluator.DOORDASH_MAX_DISTANCE_LIMIT_MILES
+                        ) {
+                            Text("+ 1 mi")
+                        }
+                    }
+
+                    Text(
+                        text = "Applies to total displayed mileage (including stacked orders). Shows a yellow warning without changing Worth It status.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
 
             Text(
@@ -288,6 +396,8 @@ private fun DoorDashSettingsScreen(
                                 doorDashMinOfferPayout = minPay,
                                 doorDashMinPerMile = ddMi,
                                 doorDashMinPerHour = ddHr,
+                                doorDashMaxDistanceEnabled = maxDistanceEnabled,
+                                doorDashMaxDistanceMiles = maxDistanceMiles,
                                 geminiApiKey = geminiKeyText.trim()
                             )
                             ThresholdStore.save(context, updated)
@@ -311,14 +421,18 @@ private fun DoorDashSettingsScreen(
                         val updated = savedThresholds.copy(
                             doorDashMinOfferPayout = OfferEvaluator.DOORDASH_MIN_OFFER_PAYOUT,
                             doorDashMinPerMile = OfferEvaluator.DOORDASH_MIN_DOLLARS_PER_MILE,
-                            doorDashMinPerHour = OfferEvaluator.DOORDASH_MIN_DOLLARS_PER_HOUR
+                            doorDashMinPerHour = OfferEvaluator.DOORDASH_MIN_DOLLARS_PER_HOUR,
+                            doorDashMaxDistanceEnabled = true,
+                            doorDashMaxDistanceMiles = OfferEvaluator.DOORDASH_DEFAULT_MAX_DISTANCE_MILES
                         )
                         ThresholdStore.save(context, updated)
                         onThresholdsUpdated(updated)
                         minPayoutText = formatDecimal(updated.doorDashMinOfferPayout)
                         ddMileText = formatDecimal(updated.doorDashMinPerMile)
                         ddHourText = formatDecimal(updated.doorDashMinPerHour)
-                        statusMessage = "DoorDash reset to defaults ($8.00 / $1.50 / $22.00) ✓"
+                        maxDistanceEnabled = true
+                        maxDistanceMiles = OfferEvaluator.DOORDASH_DEFAULT_MAX_DISTANCE_MILES
+                        statusMessage = "DoorDash reset to defaults ($8.00 / $1.50 / $22.00 / 10 mi) ✓"
                     }
                 ) {
                     Text("Reset")
@@ -398,9 +512,15 @@ private fun HomeDashboardScreen(
     }
 
     val aiStatus = if (savedThresholds.geminiApiKey.isNotBlank()) "Enabled ✓" else "Not set (tap DoorDash Settings)"
+    val distRuleText = if (savedThresholds.doorDashMaxDistanceEnabled) {
+        "Max ${savedThresholds.doorDashMaxDistanceMiles} mi (Warning Only)"
+    } else {
+        "Distance Warning OFF"
+    }
+
     Text(
         text = "Active Rules:\n" +
-            "• DoorDash: ≥ $${formatDecimal(savedThresholds.doorDashMinOfferPayout)}/order (2× = $${formatDecimal(savedThresholds.doorDashMinOfferPayout * 2)}) • ≥ $${formatDecimal(savedThresholds.doorDashMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.doorDashMinPerHour)}/hr\n" +
+            "• DoorDash: ≥ $${formatDecimal(savedThresholds.doorDashMinOfferPayout)}/order (2× = $${formatDecimal(savedThresholds.doorDashMinOfferPayout * 2)}) • ≥ $${formatDecimal(savedThresholds.doorDashMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.doorDashMinPerHour)}/hr • $distRuleText\n" +
             "• Uber Black: ≥ $${formatDecimal(savedThresholds.uberMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.uberMinPerHour)}/hr\n" +
             "• Destination AI: $aiStatus",
         style = MaterialTheme.typography.bodyMedium
@@ -479,7 +599,7 @@ private fun HomeDashboardScreen(
                 onClick = onOpenDoorDashSettings,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Configure DoorDash Settings & Gemini AI →")
+                Text("Configure DoorDash Settings & Max Distance →")
             }
 
             Text("Uber Black Minimums", style = MaterialTheme.typography.labelLarge)
@@ -570,8 +690,8 @@ private fun HomeDashboardScreen(
                         sampleResult = evaluator.evaluate(
                             """
                             DoorDash
-                            $7.50 incl. tips
-                            2 stops (3.5 mi) • 15 min
+                            $22.50 incl. tips
+                            2 stops (12.5 mi) • 35 min
                             Customer dropoff
                             Accept
                             """.trimIndent(),
@@ -580,7 +700,7 @@ private fun HomeDashboardScreen(
                     },
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("1 Order ($7.50)")
+                    Text("Test 12.5 mi ($22.50)")
                 }
 
                 OutlinedButton(
@@ -650,6 +770,28 @@ private fun HomeDashboardScreen(
                         )
                         res.failedThresholds.forEach {
                             Text("• $it", color = Color(0xFFFFCDD2))
+                        }
+                        if (res.exceedsMaxDistance && !res.distanceWarningMessage.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFFFACC15), RoundedCornerShape(6.dp))
+                                    .padding(8.dp)
+                            ) {
+                                Text(
+                                    text = "DISTANCE WARNING:",
+                                    color = Color(0xFF1F2937),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                                Text(
+                                    text = res.distanceWarningMessage,
+                                    color = Color(0xFF111827),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                         res.errorMessage?.let {
                             Text(it, color = Color(0xFFE0E0E0))
