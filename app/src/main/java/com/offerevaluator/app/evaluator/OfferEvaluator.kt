@@ -12,6 +12,9 @@ class OfferEvaluator {
         const val DOORDASH_MIN_DOLLARS_PER_MILE = 1.50
         const val DOORDASH_MIN_DOLLARS_PER_HOUR = 22.00
         const val DOORDASH_MIN_OFFER_PAYOUT = 8.00
+        const val DOORDASH_DEFAULT_MAX_DISTANCE_MILES = 10
+        const val DOORDASH_MIN_DISTANCE_LIMIT_MILES = 5
+        const val DOORDASH_MAX_DISTANCE_LIMIT_MILES = 20
         const val DOORDASH_EST_MINUTES_PER_MILE = 3.0
 
         // Uber Black thresholds
@@ -46,7 +49,6 @@ class OfferEvaluator {
 
         private val UBER_SUMMARY_BULLET_REGEX = Regex("""[•·]""")
 
-        // Stacked DoorDash order detection patterns
         private val MULTIPLE_DROPOFFS_REGEX = Regex(
             """multiple\s*drop[\s-]*offs?\s*\(\s*(\d+)\s*stops?\s*\)""",
             RegexOption.IGNORE_CASE
@@ -200,12 +202,6 @@ class OfferEvaluator {
         }
     }
 
-    /**
-     * Determines how many DoorDash deliveries are combined in this offer:
-     * - "Multiple dropoffs (2 stops)" -> 2 orders
-     * - "2 orders" / "3 orders" -> 2 / 3 orders
-     * - "2 stops" -> 1 order (1 pickup + 1 dropoff); "3-4 stops" -> 2 orders; "5-6 stops" -> 3 orders
-     */
     fun extractDoorDashOrderCount(text: String): Int {
         MULTIPLE_DROPOFFS_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull()?.let { dropoffs ->
             if (dropoffs >= 1) return dropoffs
@@ -273,6 +269,7 @@ class OfferEvaluator {
         val orderCount = extractDoorDashOrderCount(text)
         val requiredMinPayout = roundTwoDecimals(thresholds.doorDashMinOfferPayout * orderCount)
         val roundedPayout = roundTwoDecimals(payout)
+        val roundedMiles = roundTwoDecimals(totalMiles)
 
         val dollarsPerMile = roundTwoDecimals(payout / totalMiles)
         val dollarsPerHour = roundTwoDecimals((payout / totalMinutes) * 60.0)
@@ -313,11 +310,24 @@ class OfferEvaluator {
             )
         }
 
+        // Warning-only distance rule (does NOT alter isWorthIt or WORTH_IT/NOT_WORTH_IT status)
+        val maxDistanceMiles = thresholds.doorDashMaxDistanceMiles.coerceIn(
+            DOORDASH_MIN_DISTANCE_LIMIT_MILES,
+            DOORDASH_MAX_DISTANCE_LIMIT_MILES
+        )
+        val exceedsMaxDistance = thresholds.doorDashMaxDistanceEnabled &&
+            roundedMiles > maxDistanceMiles.toDouble()
+        val distanceWarningMessage = if (exceedsMaxDistance) {
+            "This offer exceeds your $maxDistanceMiles-mile maximum."
+        } else {
+            null
+        }
+
         val isWorthIt = failedThresholds.isEmpty()
         return OfferResult(
             app = RideshareApp.DOORDASH,
             payout = roundedPayout,
-            totalMiles = roundTwoDecimals(totalMiles),
+            totalMiles = roundedMiles,
             totalMinutes = roundTwoDecimals(totalMinutes),
             dollarsPerMile = dollarsPerMile,
             dollarsPerHour = dollarsPerHour,
@@ -327,7 +337,9 @@ class OfferEvaluator {
             timeWasEstimated = timeWasEstimated,
             offerSignature = buildSignature(RideshareApp.DOORDASH, payout, totalMiles, totalMinutes, orderCount),
             orderCount = orderCount,
-            requiredMinPayout = requiredMinPayout
+            requiredMinPayout = requiredMinPayout,
+            exceedsMaxDistance = exceedsMaxDistance,
+            distanceWarningMessage = distanceWarningMessage
         )
     }
 
