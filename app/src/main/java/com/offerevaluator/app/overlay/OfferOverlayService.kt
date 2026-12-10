@@ -25,6 +25,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -131,6 +132,8 @@ class OfferOverlayService : Service() {
 
     private val tappedPinsByOffer = HashMap<String, MutableList<PinCandidate>>()
     private var lastAutoTapTimeMs = 0L
+    private var lastPeekedOfferSignature: String? = null
+    private var isPeekInProgress = false
 
     private var currentResult by mutableStateOf<OfferResult?>(null)
     private var destinationState by mutableStateOf<DestinationIntelligenceState?>(null)
@@ -143,7 +146,7 @@ class OfferOverlayService : Service() {
     private val scanRunnable = object : Runnable {
         override fun run() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (autoScanEnabled && isProjectionActive && pm.isInteractive) {
+            if (autoScanEnabled && isProjectionActive && pm.isInteractive && !isPeekInProgress) {
                 captureAndAnalyzeLatestFrame()
             }
             handler.postDelayed(this, SCAN_INTERVAL_MS)
@@ -350,26 +353,15 @@ class OfferOverlayService : Service() {
         isProjectionActive = true
     }
 
-    private fun captureAndAnalyzeLatestFrame(forceManual: Boolean = false) {
-        val reader = imageReader ?: return
-        if (!isProcessingFrame.compareAndSet(false, true)) return
-
-        val thresholds = ThresholdStore.load(this)
-        activeThresholds = thresholds
-
+    private fun grabLatestBitmap(): Bitmap? {
+        val reader = imageReader ?: return null
         val image = try {
             reader.acquireLatestImage()
         } catch (_: Throwable) {
-            isProcessingFrame.set(false)
-            return
-        }
+            return null
+        } ?: return null
 
-        if (image == null) {
-            isProcessingFrame.set(false)
-            return
-        }
-
-        val bitmap = try {
+        return try {
             val plane = image.planes[0]
             val buffer = plane.buffer
             buffer.rewind()
@@ -400,13 +392,42 @@ class OfferOverlayService : Service() {
                 }
             }
         } catch (_: Throwable) {
-            isProcessingFrame.set(false)
-            return
+            null
         } finally {
             try {
                 image.close()
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun setOverlayPeekHidden(hidden: Boolean) {
+        val view = overlayView ?: return
+        try {
+            if (hidden) {
+                view.visibility = View.GONE
+                layoutParams.flags = layoutParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            } else {
+                layoutParams.flags = layoutParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                view.visibility = View.VISIBLE
+            }
+            if (view.isAttachedToWindow) {
+                windowManager.updateViewLayout(view, layoutParams)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun captureAndAnalyzeLatestFrame(forceManual: Boolean = false) {
+        if (!isProcessingFrame.compareAndSet(false, true)) return
+
+        val thresholds = ThresholdStore.load(this)
+        activeThresholds = thresholds
+
+        val bitmap = grabLatestBitmap()
+        if (bitmap == null) {
+            isProcessingFrame.set(false)
+            return
         }
 
         try {
@@ -424,8 +445,26 @@ class OfferOverlayService : Service() {
 
                     if (isValidOffer) {
                         consecutiveNoOfferScans = 0
+                        val signature = evaluated.offerSignature
+
+                        // Tap-First Peek: For a brand-new DoorDash offer with Auto-Tap ON, briefly
+                        // hide the overlay so we can see, tap the human pin, and read the address pill
+                        // BEFORE showing the red/green overlay on top of the map.
+                        val shouldTapFirst = evaluated.app == RideshareApp.DOORDASH &&
+                            signature != null &&
+                            signature != lastPeekedOfferSignature &&
+                            thresholds.autoTapPinEnabled &&
+                            PinAutoTapAccessibilityService.instance != null &&
+                            !forceManual
+
+                        if (shouldTapFirst) {
+                            lastPeekedOfferSignature = signature
+                            startUnobstructedTapFirstPeek(evaluated, thresholds)
+                            return@addOnSuccessListener
+                        }
+
                         val isSameActiveOffer = currentResult?.offerSignature != null &&
-                            currentResult?.offerSignature == evaluated.offerSignature
+                            currentResult?.offerSignature == signature
 
                         if (!isSameActiveOffer || forceManual || appSwitched) {
                             if (deduplicator.shouldEmit(evaluated) || forceManual || appSwitched || !isSameActiveOffer) {
@@ -455,6 +494,7 @@ class OfferOverlayService : Service() {
                         if (consecutiveNoOfferScans >= 6 && currentResult != null) {
                             currentResult = null
                             destinationState = null
+                            lastPeekedOfferSignature = null
                             deduplicator.reset()
                         }
                     }
@@ -483,6 +523,133 @@ class OfferOverlayService : Service() {
         } catch (_: Throwable) {
             bitmap.recycle()
             isProcessingFrame.set(false)
+        }
+    }
+
+    /**
+     * Temporarily hides the overlay (~150ms + ~550ms tap window) so DoorDash's entire map
+     * is unobstructed: detects and taps the Human pin, captures the revealed address pill
+     * cleanly, then restores the overlay immediately with trip math + destination analysis.
+     */
+    private fun startUnobstructedTapFirstPeek(
+        initialOffer: OfferResult,
+        thresholds: OfferThresholds
+    ) {
+        val signature = initialOffer.offerSignature ?: return
+        isPeekInProgress = true
+        setOverlayPeekHidden(true)
+
+        // Fail-safe: guarantee overlay returns within 1.6s no matter what
+        handler.postDelayed({
+            if (isPeekInProgress && !isServiceDestroyed) {
+                setOverlayPeekHidden(false)
+                isPeekInProgress = false
+                if (currentResult?.offerSignature != signature) {
+                    currentResult = initialOffer
+                    isBannerVisible = true
+                }
+            }
+        }, 1600L)
+
+        // Step 1 (150ms): Capture clean unobstructed map frame and tap the Human pin
+        handler.postDelayed({
+            if (isServiceDestroyed) return@postDelayed
+            val cleanBitmap = grabLatestBitmap()
+            if (cleanBitmap == null) {
+                finishPeekAndShowOffer(initialOffer, null, null, thresholds)
+                return@postDelayed
+            }
+
+            maskStatusBarOnly(cleanBitmap)
+            textRecognizer.process(InputImage.fromBitmap(cleanBitmap, 0))
+                .addOnSuccessListener { cleanVisionText ->
+                    val ocrContext = MapOcrExtractor.extract(
+                        visionText = cleanVisionText,
+                        bitmapWidth = cleanBitmap.width,
+                        bitmapHeight = cleanBitmap.height,
+                        overlayBox = null
+                    )
+
+                    if (ocrContext.tappedAddresses.isNotEmpty()) {
+                        finishPeekAndShowOffer(initialOffer, cleanBitmap, cleanVisionText, thresholds)
+                        cleanBitmap.recycle()
+                        return@addOnSuccessListener
+                    }
+
+                    val pins = MapPinDetector.detectPins(
+                        bitmap = cleanBitmap,
+                        overlayBox = null,
+                        excludedTextBoxes = ocrContext.excludedBoxes,
+                        maxPins = (initialOffer.orderCount + 1).coerceAtMost(4)
+                    )
+                    cleanBitmap.recycle()
+
+                    val tapped = maybeAutoTapDeliveryPin(
+                        signature = signature,
+                        pins = pins,
+                        overlayNormBox = null
+                    )
+
+                    if (!tapped) {
+                        finishPeekAndShowOffer(initialOffer, null, null, thresholds)
+                        return@addOnSuccessListener
+                    }
+
+                    // Step 2 (520ms after tap): Capture clean unobstructed frame WITH revealed address pill
+                    handler.postDelayed({
+                        if (isServiceDestroyed) return@postDelayed
+                        val postTapBitmap = grabLatestBitmap()
+                        if (postTapBitmap == null) {
+                            finishPeekAndShowOffer(initialOffer, null, null, thresholds)
+                            return@postDelayed
+                        }
+                        maskStatusBarOnly(postTapBitmap)
+                        textRecognizer.process(InputImage.fromBitmap(postTapBitmap, 0))
+                            .addOnSuccessListener { postTapVisionText ->
+                                val freshOffer = offerEvaluator.evaluate(postTapVisionText.text, thresholds)
+                                val offerToUse = if (freshOffer.app == RideshareApp.DOORDASH &&
+                                    freshOffer.status != EvaluationStatus.UNABLE_TO_EVALUATE
+                                ) freshOffer else initialOffer
+                                finishPeekAndShowOffer(offerToUse, postTapBitmap, postTapVisionText, thresholds)
+                            }
+                            .addOnFailureListener {
+                                finishPeekAndShowOffer(initialOffer, null, null, thresholds)
+                            }
+                            .addOnCompleteListener {
+                                postTapBitmap.recycle()
+                            }
+                    }, 520L)
+                }
+                .addOnFailureListener {
+                    cleanBitmap.recycle()
+                    finishPeekAndShowOffer(initialOffer, null, null, thresholds)
+                }
+        }, 150L)
+    }
+
+    private fun finishPeekAndShowOffer(
+        offer: OfferResult,
+        unobstructedBitmap: Bitmap?,
+        unobstructedVisionText: Text?,
+        thresholds: OfferThresholds
+    ) {
+        if (isServiceDestroyed) return
+        setOverlayPeekHidden(false)
+        isPeekInProgress = false
+
+        deduplicator.shouldEmit(offer)
+        currentResult = offer
+        isBannerVisible = true
+
+        if (unobstructedBitmap != null && unobstructedVisionText != null) {
+            triggerDestinationIntelligence(
+                evaluated = offer,
+                bitmap = unobstructedBitmap,
+                visionText = unobstructedVisionText,
+                overlayNormBox = null,
+                forceRefresh = false,
+                thresholds = thresholds
+            )
         }
     }
 
@@ -525,7 +692,6 @@ class OfferOverlayService : Service() {
             maxPins = (evaluated.orderCount + 1).coerceAtMost(4)
         )
 
-        // Optional Auto-Tap: if enabled and no customer address is visible yet, tap the detected map pin
         if (thresholds.autoTapPinEnabled &&
             ocrContext.tappedAddresses.isEmpty() &&
             !alreadyResolvedForOffer
@@ -613,12 +779,11 @@ class OfferOverlayService : Service() {
         if (now - lastAutoTapTimeMs < AUTO_TAP_COOLDOWN_MS) return false
 
         val tappedList = tappedPinsByOffer.getOrPut(signature) { mutableListOf() }
-        // Hard safety limit: never auto-tap more than 2 times per offer
         if (tappedList.size >= 2) return false
 
         val candidate = pins.firstOrNull { pin ->
             val inSafeMapZone = pin.normX in 0.08f..0.90f &&
-                pin.normY in 0.08f..0.46f &&
+                pin.normY in 0.08f..0.50f &&
                 !(pin.normX > 0.68f && pin.normY < 0.14f)
 
             val overlapsOverlay = overlayNormBox != null &&
@@ -642,7 +807,9 @@ class OfferOverlayService : Service() {
 
     private fun getOverlayNormalizedBox(): NormalizedBox? {
         val view = overlayView ?: return null
-        if (!view.isAttachedToWindow || view.width <= 0 || view.height <= 0) return null
+        if (!view.isAttachedToWindow || view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) {
+            return null
+        }
         val loc = IntArray(2)
         view.getLocationOnScreen(loc)
         return NormalizedBox(
@@ -651,6 +818,15 @@ class OfferOverlayService : Service() {
             right = ((loc[0] + view.width).toFloat() / screenWidth).coerceIn(0f, 1f),
             bottom = ((loc[1] + view.height).toFloat() / screenHeight).coerceIn(0f, 1f)
         )
+    }
+
+    private fun maskStatusBarOnly(bitmap: Bitmap) {
+        val canvas = Canvas(bitmap)
+        val paint = Paint().apply {
+            color = android.graphics.Color.BLACK
+            style = Paint.Style.FILL
+        }
+        canvas.drawRect(0f, 0f, bitmap.width.toFloat(), bitmap.height * 0.038f, paint)
     }
 
     private fun maskOverlayArea(bitmap: Bitmap) {
@@ -663,7 +839,7 @@ class OfferOverlayService : Service() {
         canvas.drawRect(0f, 0f, bitmap.width.toFloat(), bitmap.height * 0.038f, paint)
 
         val view = overlayView ?: return
-        if (!view.isAttachedToWindow || view.width <= 0 || view.height <= 0) return
+        if (!view.isAttachedToWindow || view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return
 
         val loc = IntArray(2)
         view.getLocationOnScreen(loc)
@@ -705,7 +881,7 @@ class OfferOverlayService : Service() {
 
     override fun onDestroy() {
         isServiceDestroyed = true
-        handler.removeCallbacks(scanRunnable)
+        handler.removeCallbacksAndMessages(null)
         tearDownProjection()
         textRecognizer.close()
 
