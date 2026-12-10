@@ -2,6 +2,7 @@ package com.offerevaluator.app.destination
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -17,61 +18,94 @@ object MapPinDetector {
         val height = bitmap.height
         if (width < 200 || height < 400) return emptyList()
 
-        val startY = (height * 0.06f).roundToInt()
-        val endY = (height * 0.48f).roundToInt()
+        val startY = (height * 0.05f).roundToInt()
+        val endY = (height * 0.50f).roundToInt()
         val regionHeight = endY - startY
-        if (regionHeight <= 40) return emptyList()
+        if (regionHeight <= 80) return emptyList()
 
         val pixels = IntArray(width * regionHeight)
         bitmap.getPixels(pixels, 0, width, 0, startY, width, regionHeight)
 
-        val radius = (width * 0.016f).roundToInt().coerceIn(10, 26)
-        val outerOffset = (radius * 1.35f).roundToInt()
-        val step = 3
+        // Real DoorDash pin badge is ~9.5-10.5% of screen width (radius ~0.046 * width)
+        val radius = (width * 0.046f).roundToInt().coerceIn(26, 72)
+        val rInner = (radius * 0.58f).roundToInt()
+        val rDiagInner = (rInner * 0.707f).roundToInt()
+        val rOuter = (radius * 1.28f).roundToInt()
+        val rDiagOuter = (rOuter * 0.707f).roundToInt()
+        val iconHalf = (radius * 0.34f).roundToInt()
+        val step = 4
+
+        val topRowMin = -(radius * 0.24f).roundToInt()
+        val topRowMax = -(radius * 0.05f).roundToInt()
+        val headHalfX = (radius * 0.10f).roundToInt()
+        val cornerMinX = (radius * 0.14f).roundToInt()
+        val cornerMaxX = (radius * 0.26f).roundToInt()
 
         val rawHits = mutableListOf<PinCandidate>()
 
-        for (y in outerOffset until (regionHeight - outerOffset * 2) step step) {
-            for (x in outerOffset until (width - outerOffset) step step) {
+        for (y in rOuter until (regionHeight - rOuter) step step) {
+            for (x in rOuter until (width - rOuter) step step) {
                 val normX = x.toFloat() / width
                 val normY = (startY + y).toFloat() / height
 
                 if (normX < 0.08f || normX > 0.90f) continue
-                // Never detect inside top-right Decline button area
                 if (normX > 0.68f && normY < 0.14f) continue
                 if (overlayBox != null && overlayBox.contains(normX, normY)) continue
                 if (excludedTextBoxes.any { it.contains(normX, normY) }) continue
 
-                val centerPixel = pixels[y * width + x]
-                if (!isBrightWhite(centerPixel)) continue
+                val innerDarkCount = countDark(pixels, width, x, y, rInner, rDiagInner)
+                if (innerDarkCount < 7) continue
 
-                val ringDarkCount = listOf(
-                    pixels[(y - radius / 2) * width + x],
-                    pixels[(y + radius / 2) * width + x],
-                    pixels[y * width + (x - radius / 2)],
-                    pixels[y * width + (x + radius / 2)],
-                    pixels[(y - radius) * width + x],
-                    pixels[y * width + (x - radius)],
-                    pixels[y * width + (x + radius)]
-                ).count { isVeryDark(it) }
+                val outerLightCount = countLight(pixels, width, x, y, rOuter, rDiagOuter)
+                if (outerLightCount < 6) continue
 
-                if (ringDarkCount < 5) continue
+                var whiteIconPixels = 0
+                var darkCenterPixels = 0
+                for (dy in -iconHalf..iconHalf step 2) {
+                    val rowOffset = (y + dy) * width
+                    for (dx in -iconHalf..iconHalf step 2) {
+                        val p = pixels[rowOffset + x + dx]
+                        if (isIconWhite(p)) {
+                            whiteIconPixels++
+                        } else if (isVeryDark(p)) {
+                            darkCenterPixels++
+                        }
+                    }
+                }
+                if (whiteIconPixels < 4 || darkCenterPixels < whiteIconPixels * 2) continue
 
-                val outerLightCount = listOf(
-                    pixels[(y - outerOffset) * width + x],
-                    pixels[(y + outerOffset) * width + x],
-                    pixels[y * width + (x - outerOffset)],
-                    pixels[y * width + (x + outerOffset)]
-                ).count { isMapBackground(it) }
+                // Distinguish Human (narrow centered head, dark upper-outer corners)
+                // from Restaurant Storefront (wide flat roof reaching upper-outer corners)
+                var centeredHeadPixels = 0
+                var upperOuterCornerPixels = 0
+                for (dy in topRowMin..topRowMax step 2) {
+                    val rowOffset = (y + dy) * width
+                    for (dx in -cornerMaxX..cornerMaxX step 2) {
+                        if (isIconWhite(pixels[rowOffset + x + dx])) {
+                            val absDx = abs(dx)
+                            if (absDx <= headHalfX) {
+                                centeredHeadPixels++
+                            } else if (absDx in cornerMinX..cornerMaxX) {
+                                upperOuterCornerPixels++
+                            }
+                        }
+                    }
+                }
 
-                if (outerLightCount < 3) continue
+                val humanShapeBonus = when {
+                    centeredHeadPixels >= 2 && upperOuterCornerPixels <= 1 -> 25
+                    upperOuterCornerPixels >= 3 -> -12
+                    else -> 0
+                }
 
-                // Bonus score if DoorDash's small white-center/dark-ring "o" dropoff dot sits right below the pin
-                val dotY = (y + (radius * 1.65f).roundToInt()).coerceAtMost(regionHeight - 2)
-                val dotCenter = pixels[dotY * width + x]
-                val dotBonus = if (isBrightWhite(dotCenter)) 8 else 0
+                val dotOffset = (radius * 1.32f).roundToInt()
+                val dotBonus = if (y + dotOffset < regionHeight && isIconWhite(pixels[(y + dotOffset) * width + x])) 6 else 0
 
-                rawHits += PinCandidate(normX, normY, ringDarkCount + outerLightCount + dotBonus)
+                rawHits += PinCandidate(
+                    normX = normX,
+                    normY = normY,
+                    score = innerDarkCount + outerLightCount + dotBonus + humanShapeBonus
+                )
             }
         }
 
@@ -80,7 +114,7 @@ object MapPinDetector {
         val clustered = mutableListOf<PinCandidate>()
         for (hit in rawHits.sortedByDescending { it.score }) {
             val isDuplicate = clustered.any { existing ->
-                hypot(existing.normX - hit.normX, existing.normY - hit.normY) < 0.045f
+                hypot(existing.normX - hit.normX, existing.normY - hit.normY) < 0.06f
             }
             if (!isDuplicate) {
                 clustered += hit
@@ -91,11 +125,37 @@ object MapPinDetector {
         return clustered
     }
 
-    private fun isBrightWhite(pixel: Int): Boolean {
+    private fun countDark(pixels: IntArray, width: Int, x: Int, y: Int, r: Int, d: Int): Int {
+        var count = 0
+        if (isVeryDark(pixels[(y - r) * width + x])) count++
+        if (isVeryDark(pixels[(y + r) * width + x])) count++
+        if (isVeryDark(pixels[y * width + (x - r)])) count++
+        if (isVeryDark(pixels[y * width + (x + r)])) count++
+        if (isVeryDark(pixels[(y - d) * width + (x - d)])) count++
+        if (isVeryDark(pixels[(y - d) * width + (x + d)])) count++
+        if (isVeryDark(pixels[(y + d) * width + (x - d)])) count++
+        if (isVeryDark(pixels[(y + d) * width + (x + d)])) count++
+        return count
+    }
+
+    private fun countLight(pixels: IntArray, width: Int, x: Int, y: Int, r: Int, d: Int): Int {
+        var count = 0
+        if (isMapBackground(pixels[(y - r) * width + x])) count++
+        if (isMapBackground(pixels[(y + r) * width + x])) count++
+        if (isMapBackground(pixels[y * width + (x - r)])) count++
+        if (isMapBackground(pixels[y * width + (x + r)])) count++
+        if (isMapBackground(pixels[(y - d) * width + (x - d)])) count++
+        if (isMapBackground(pixels[(y - d) * width + (x + d)])) count++
+        if (isMapBackground(pixels[(y + d) * width + (x - d)])) count++
+        if (isMapBackground(pixels[(y + d) * width + (x + d)])) count++
+        return count
+    }
+
+    private fun isIconWhite(pixel: Int): Boolean {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        return r >= 205 && g >= 205 && b >= 205
+        return r >= 175 && g >= 175 && b >= 175
     }
 
     private fun isVeryDark(pixel: Int): Boolean {
@@ -109,6 +169,6 @@ object MapPinDetector {
         val r = Color.red(pixel)
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
-        return (r + g + b) / 3 >= 120
+        return (r + g + b) / 3 >= 115
     }
 }
