@@ -47,6 +47,7 @@ data class MapOcrContext(
     val storeAddress: String?,
     val cityStateAnchor: String?,
     val excludedBoxes: List<NormalizedBox>
+            val sawStorePopup: Boolean = false
 )
 
 data class DeliveryDestination(
