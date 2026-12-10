@@ -19,7 +19,7 @@ object MapPinDetector {
         if (width < 200 || height < 400) return emptyList()
 
         val startY = (height * 0.05f).roundToInt()
-        val endY = (height * 0.50f).roundToInt()
+        val endY = (height * 0.53f).roundToInt()
         val regionHeight = endY - startY
         if (regionHeight <= 80) return emptyList()
 
