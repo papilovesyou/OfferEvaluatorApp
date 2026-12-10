@@ -74,9 +74,9 @@ object MapOcrExtractor {
                     val cleaned = cleanAddressOrLabel(text)
                     val isRoad = ROAD_SUFFIX_REGEX.containsMatchIn(cleaned)
 
-                    if (TAPPED_ADDRESS_REGEX.matches(cleaned) &&
+                   if (TAPPED_ADDRESS_REGEX.matches(cleaned) &&
                         !HIGHWAY_SHIELD_REGEX.matches(cleaned) &&
-                        (isRoad || cleaned.split(" ").size >= 2) &&
+                        isRoad &&
                         !cleaned.endsWith("mi", ignoreCase = true) &&
                         !cleaned.endsWith("min", ignoreCase = true)
                     ) {
