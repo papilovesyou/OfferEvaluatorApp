@@ -79,6 +79,7 @@ import com.offerevaluator.app.destination.DestinationIntelligenceState
 import com.offerevaluator.app.destination.MapOcrExtractor
 import com.offerevaluator.app.destination.MapPinDetector
 import com.offerevaluator.app.destination.NormalizedBox
+import com.offerevaluator.app.destination.PinCandidate
 import com.offerevaluator.app.destination.PropertyClassification
 import com.offerevaluator.app.evaluator.EvaluationStatus
 import com.offerevaluator.app.evaluator.OfferDeduplicator
@@ -88,6 +89,7 @@ import com.offerevaluator.app.evaluator.OfferThresholds
 import com.offerevaluator.app.evaluator.RideshareApp
 import com.offerevaluator.app.evaluator.ThresholdStore
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 class OfferOverlayService : Service() {
@@ -102,6 +104,7 @@ class OfferOverlayService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val SCAN_INTERVAL_MS = 1200L
         private const val MAX_CAPTURE_WIDTH = 1200
+        private const val AUTO_TAP_COOLDOWN_MS = 1600L
     }
 
     private lateinit var windowManager: WindowManager
@@ -125,6 +128,9 @@ class OfferOverlayService : Service() {
     private val offerEvaluator = OfferEvaluator()
     private val deduplicator = OfferDeduplicator()
     private val isProcessingFrame = AtomicBoolean(false)
+
+    private val tappedPinsByOffer = HashMap<String, MutableList<PinCandidate>>()
+    private var lastAutoTapTimeMs = 0L
 
     private var currentResult by mutableStateOf<OfferResult?>(null)
     private var destinationState by mutableStateOf<DestinationIntelligenceState?>(null)
@@ -421,7 +427,6 @@ class OfferOverlayService : Service() {
                         val isSameActiveOffer = currentResult?.offerSignature != null &&
                             currentResult?.offerSignature == evaluated.offerSignature
 
-                        // Keep the banner completely static for the same active offer (and don't re-open if hidden)
                         if (!isSameActiveOffer || forceManual || appSwitched) {
                             if (deduplicator.shouldEmit(evaluated) || forceManual || appSwitched || !isSameActiveOffer) {
                                 currentResult = evaluated
@@ -436,7 +441,7 @@ class OfferOverlayService : Service() {
                                 visionText = visionText,
                                 overlayNormBox = overlayNormBox,
                                 forceRefresh = forceManual,
-                                geminiApiKey = thresholds.geminiApiKey
+                                thresholds = thresholds
                             )
                         } else {
                             destinationState = null
@@ -487,7 +492,7 @@ class OfferOverlayService : Service() {
         visionText: Text,
         overlayNormBox: NormalizedBox?,
         forceRefresh: Boolean = false,
-        geminiApiKey: String = ""
+        thresholds: OfferThresholds
     ) {
         val signature = evaluated.offerSignature ?: return
         val existingState = destinationState
@@ -496,7 +501,6 @@ class OfferOverlayService : Service() {
             !existingState.isLoading &&
             existingState.destinations.any { it.classification != PropertyClassification.UNKNOWN }
 
-        // Keep single-order resolved destinations static while zooming/panning
         if (!forceRefresh && evaluated.orderCount <= 1 && alreadyResolvedForOffer) {
             return
         }
@@ -508,14 +512,41 @@ class OfferOverlayService : Service() {
             overlayBox = overlayNormBox
         )
 
-        // While zooming/panning, if the tapped address temporarily disappears from view, keep existing result static
         if (!forceRefresh && existingState?.offerSignature == signature && ocrContext.tappedAddresses.isEmpty()) {
-            if (existingState.isLoading || alreadyResolvedForOffer) {
+            if (existingState.isLoading || (alreadyResolvedForOffer && !ocrContext.sawStorePopup)) {
                 return
             }
         }
 
-        // Ignore minor OCR character flicker on the same house number while zooming
+        val pins = MapPinDetector.detectPins(
+            bitmap = bitmap,
+            overlayBox = overlayNormBox,
+            excludedTextBoxes = ocrContext.excludedBoxes,
+            maxPins = (evaluated.orderCount + 1).coerceAtMost(4)
+        )
+
+        // Optional Auto-Tap: if enabled and no customer address is visible yet, tap the detected map pin
+        if (thresholds.autoTapPinEnabled &&
+            ocrContext.tappedAddresses.isEmpty() &&
+            !alreadyResolvedForOffer
+        ) {
+            val tappedAlready = maybeAutoTapDeliveryPin(
+                signature = signature,
+                pins = pins,
+                overlayNormBox = overlayNormBox
+            )
+            if (tappedAlready) {
+                if (existingState?.offerSignature != signature) {
+                    destinationState = DestinationIntelligenceState(
+                        offerSignature = signature,
+                        evidenceKey = "$signature|autotap",
+                        isLoading = true
+                    )
+                }
+                return
+            }
+        }
+
         if (!forceRefresh && alreadyResolvedForOffer && ocrContext.tappedAddresses.isNotEmpty()) {
             val newHouseNumbers = ocrContext.tappedAddresses
                 .map { it.text.substringBefore(" ").trim() }
@@ -532,7 +563,7 @@ class OfferOverlayService : Service() {
         }
 
         val tappedKey = ocrContext.tappedAddresses.joinToString(",") { it.text }
-        val hasAiKey = geminiApiKey.isNotBlank()
+        val hasAiKey = thresholds.geminiApiKey.isNotBlank()
         val evidenceKey = "$signature|$tappedKey|$hasAiKey"
         if (!forceRefresh && existingState?.evidenceKey == evidenceKey) return
 
@@ -555,13 +586,6 @@ class OfferOverlayService : Service() {
             isLoading = true
         )
 
-        val pins = MapPinDetector.detectPins(
-            bitmap = bitmap,
-            overlayBox = overlayNormBox,
-            excludedTextBoxes = ocrContext.excludedBoxes,
-            maxPins = (evaluated.orderCount + 1).coerceAtMost(4)
-        )
-
         destinationEngine.analyzeAsync(
             offerSignature = signature,
             evidenceKey = evidenceKey,
@@ -569,7 +593,7 @@ class OfferOverlayService : Service() {
             pins = pins,
             ocrContext = ocrContext,
             forceRefresh = forceRefresh,
-            geminiApiKey = geminiApiKey
+            geminiApiKey = thresholds.geminiApiKey
         ) { resultState ->
             handler.post {
                 if (!isServiceDestroyed && currentResult?.offerSignature == signature) {
@@ -577,6 +601,43 @@ class OfferOverlayService : Service() {
                 }
             }
         }
+    }
+
+    private fun maybeAutoTapDeliveryPin(
+        signature: String,
+        pins: List<PinCandidate>,
+        overlayNormBox: NormalizedBox?
+    ): Boolean {
+        val accessService = PinAutoTapAccessibilityService.instance ?: return false
+        val now = System.currentTimeMillis()
+        if (now - lastAutoTapTimeMs < AUTO_TAP_COOLDOWN_MS) return false
+
+        val tappedList = tappedPinsByOffer.getOrPut(signature) { mutableListOf() }
+        // Hard safety limit: never auto-tap more than 2 times per offer
+        if (tappedList.size >= 2) return false
+
+        val candidate = pins.firstOrNull { pin ->
+            val inSafeMapZone = pin.normX in 0.08f..0.90f &&
+                pin.normY in 0.08f..0.46f &&
+                !(pin.normX > 0.68f && pin.normY < 0.14f)
+
+            val overlapsOverlay = overlayNormBox != null &&
+                pin.normX in (overlayNormBox.left - 0.03f)..(overlayNormBox.right + 0.03f) &&
+                pin.normY in (overlayNormBox.top - 0.03f)..(overlayNormBox.bottom + 0.03f)
+
+            val alreadyTried = tappedList.any { prev ->
+                hypot(prev.normX - pin.normX, prev.normY - pin.normY) < 0.05f
+            }
+
+            inSafeMapZone && !overlapsOverlay && !alreadyTried
+        } ?: return false
+
+        tappedList += candidate
+        lastAutoTapTimeMs = now
+        val tapX = candidate.normX * screenWidth
+        val tapY = candidate.normY * screenHeight
+        accessService.tapAt(tapX, tapY)
+        return true
     }
 
     private fun getOverlayNormalizedBox(): NormalizedBox? {
