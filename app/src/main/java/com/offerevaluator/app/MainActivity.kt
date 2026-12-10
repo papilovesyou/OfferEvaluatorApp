@@ -1,5 +1,9 @@
 package com.offerevaluator.app
 
+
+import androidx.compose.material3.Switch
+import androidx.compose.ui.Alignment
+import com.offerevaluator.app.overlay.PinAutoTapAccessibilityService
 import android.Manifest
 import android.app.Activity
 import android.content.Context
