@@ -65,7 +65,7 @@ object MapOcrExtractor {
                 if (text.length < 3) continue
                 if (overlayBox != null && overlayBox.contains(normBox.centerX, normBox.centerY)) continue
 
-                (normBox.centerY in 0.045f..0.53f) {
+                if (normBox.centerY in 0.045f..0.53f) {
                     excludedBoxes += normBox
                     if (UI_NOISE_REGEX.matches(text)) continue
                     val letterCount = text.count { it.isLetter() }
@@ -74,7 +74,7 @@ object MapOcrExtractor {
                     val cleaned = cleanAddressOrLabel(text)
                     val isRoad = ROAD_SUFFIX_REGEX.containsMatchIn(cleaned)
 
-                   if (TAPPED_ADDRESS_REGEX.matches(cleaned) &&
+                    if (TAPPED_ADDRESS_REGEX.matches(cleaned) &&
                         !HIGHWAY_SHIELD_REGEX.matches(cleaned) &&
                         isRoad &&
                         !cleaned.endsWith("mi", ignoreCase = true) &&
@@ -94,7 +94,7 @@ object MapOcrExtractor {
                             isRoadLabel = isRoad
                         )
                     }
-                } else if (normBox.centerY > 0.52f) {
+                } else if (normBox.centerY > 0.53f) {
                     if (storeAddress == null &&
                         STREET_ADDRESS_LINE_REGEX.matches(text) &&
                         ROAD_SUFFIX_REGEX.containsMatchIn(text)
@@ -117,7 +117,6 @@ object MapOcrExtractor {
             }
         }
 
-        // Ignore popup pill if it matches the restaurant pickup address from the bottom card
         var sawStorePopup = false
         val customerTapped = rawTappedCandidates.filter { candidate ->
             val matchesStore = isSameStreetAddress(candidate.text, storeAddress)
