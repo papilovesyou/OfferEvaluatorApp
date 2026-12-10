@@ -52,8 +52,10 @@ class PinAutoTapAccessibilityService : AccessibilityService() {
     fun tapAt(screenX: Float, screenY: Float, onResult: (Boolean) -> Unit = {}) {
         val path = Path().apply {
             moveTo(screenX, screenY)
+            
+            lineTo(screenX + 1f, screenY + 1f)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 80L)
         val gesture = GestureDescription.Builder()
             .addStroke(stroke)
             .build()
