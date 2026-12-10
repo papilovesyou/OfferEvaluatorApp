@@ -9,7 +9,6 @@ object MapOcrExtractor {
         RegexOption.IGNORE_CASE
     )
 
-    // Tapped DoorDash pin popup pill: e.g. "3205 Allen St", "3205 Allen St, Apt 204", "120 Oak Ave #4"
     private val TAPPED_ADDRESS_REGEX = Regex(
         """^\d{1,5}[A-Za-z]?\s+[A-Za-z0-9\s.,#'-]{2,48}$"""
     )
@@ -43,11 +42,11 @@ object MapOcrExtractor {
         overlayBox: NormalizedBox?
     ): MapOcrContext {
         if (bitmapWidth <= 0 || bitmapHeight <= 0) {
-            return MapOcrContext(emptyList(), emptyList(), null, null, emptyList())
+            return MapOcrContext(emptyList(), emptyList(), null, null, emptyList(), false)
         }
 
         val mapLabels = mutableListOf<MapLabel>()
-        val tappedAddresses = mutableListOf<MapLabel>()
+        val rawTappedCandidates = mutableListOf<MapLabel>()
         val excludedBoxes = mutableListOf<NormalizedBox>()
         var storeAddress: String? = null
         var cityStateAnchor: String? = null
@@ -81,7 +80,7 @@ object MapOcrExtractor {
                         !cleaned.endsWith("mi", ignoreCase = true) &&
                         !cleaned.endsWith("min", ignoreCase = true)
                     ) {
-                        tappedAddresses += MapLabel(
+                        rawTappedCandidates += MapLabel(
                             text = cleaned,
                             normX = normBox.centerX,
                             normY = normBox.centerY,
@@ -118,13 +117,31 @@ object MapOcrExtractor {
             }
         }
 
+        // Ignore popup pill if it matches the restaurant pickup address from the bottom card
+        var sawStorePopup = false
+        val customerTapped = rawTappedCandidates.filter { candidate ->
+            val matchesStore = isSameStreetAddress(candidate.text, storeAddress)
+            if (matchesStore) sawStorePopup = true
+            !matchesStore
+        }.distinctBy { it.text.lowercase() }
+
         return MapOcrContext(
             mapLabels = mapLabels,
-            tappedAddresses = tappedAddresses.distinctBy { it.text.lowercase() },
+            tappedAddresses = customerTapped,
             storeAddress = storeAddress,
             cityStateAnchor = cityStateAnchor,
-            excludedBoxes = excludedBoxes
+            excludedBoxes = excludedBoxes,
+            sawStorePopup = sawStorePopup
         )
+    }
+
+    private fun isSameStreetAddress(tappedText: String, storeAddress: String?): Boolean {
+        if (storeAddress.isNullOrBlank()) return false
+        val tappedParts = tappedText.lowercase().split(Regex("""\s+""")).filter { it.isNotBlank() }
+        val storeStreetOnly = storeAddress.substringBefore(",").trim().lowercase()
+        val storeParts = storeStreetOnly.split(Regex("""\s+""")).filter { it.isNotBlank() }
+        if (tappedParts.size < 2 || storeParts.size < 2) return false
+        return tappedParts[0] == storeParts[0] && tappedParts[1] == storeParts[1]
     }
 
     private fun cleanCitySegment(raw: String): String {
