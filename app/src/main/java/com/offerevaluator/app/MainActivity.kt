@@ -171,6 +171,10 @@ private fun DoorDashSettingsScreen(
     var geminiKeyText by remember(savedThresholds) {
         mutableStateOf(savedThresholds.geminiApiKey)
     }
+    var autoTapEnabled by remember(savedThresholds) {
+    mutableStateOf(savedThresholds.autoTapPinEnabled)
+}
+val isAccessibilityOn = PinAutoTapAccessibilityService.isEnabled(context)
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
     val previewPayout = parseCurrencyInput(minPayoutText) ?: savedThresholds.doorDashMinOfferPayout
@@ -275,6 +279,52 @@ private fun DoorDashSettingsScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+
+            Row(
+             modifier = Modifier.fillMaxWidth(),
+             horizontalArrangement = Arrangement.SpaceBetween,
+             verticalAlignment = Alignment.CenterVertically
+         ) {
+             Column(modifier = Modifier.weight(1f)) {
+                 Text(
+                     text = "Auto-Tap Delivery Pin",
+                     style = MaterialTheme.typography.titleSmall,
+                     fontWeight = FontWeight.SemiBold
+                 )
+                 Text(
+                     text = if (isAccessibilityOn) {
+                         "Accessibility Service: Active ✓"
+                     } else {
+                         "Requires Accessibility permission"
+                     },
+                     style = MaterialTheme.typography.bodySmall
+                 )
+             }
+             Switch(
+                 checked = autoTapEnabled,
+                 onCheckedChange = { checked ->
+                     autoTapEnabled = checked
+                     val updated = savedThresholds.copy(autoTapPinEnabled = checked)
+                     ThresholdStore.save(context, updated)
+                     onThresholdsUpdated(updated)
+                 }
+             )
+         }
+
+         if (!isAccessibilityOn) {
+             OutlinedButton(
+                 onClick = {
+                     context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                 },
+                 modifier = Modifier.fillMaxWidth()
+             ) {
+                 Text("Enable Accessibility for Auto-Tap")
+             }
+             Text(
+                 text = "Samsung One UI tip: If Offer Evaluator is grayed out in Accessibility, open Settings → Apps → Offer Evaluator → ⋮ (top right) → Allow restricted settings.",
+                 style = MaterialTheme.typography.bodySmall
+             )
+         }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
