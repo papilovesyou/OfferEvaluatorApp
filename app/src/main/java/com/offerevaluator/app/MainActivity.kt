@@ -304,7 +304,7 @@ val isAccessibilityOn = PinAutoTapAccessibilityService.isEnabled(context)
                  checked = autoTapEnabled,
                  onCheckedChange = { checked ->
                      autoTapEnabled = checked
-                     val updated = savedThresholds.copy(autoTapPinEnabled = checked)
+                     val updated = savedThresholds.copy(autoTapPinEnabled = autoTapEnabled)
                      ThresholdStore.save(context, updated)
                      onThresholdsUpdated(updated)
                  }
