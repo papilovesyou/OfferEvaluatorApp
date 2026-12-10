@@ -9,7 +9,8 @@ data class OfferThresholds(
     val doorDashMinOfferPayout: Double = OfferEvaluator.DOORDASH_MIN_OFFER_PAYOUT,
     val uberMinPerMile: Double = OfferEvaluator.UBER_MIN_DOLLARS_PER_MILE,
     val uberMinPerHour: Double = OfferEvaluator.UBER_MIN_DOLLARS_PER_HOUR,
-    val geminiApiKey: String = ""
+    val geminiApiKey: String = "",
+    val autoTapPinEnabled: Boolean = false
 ) {
     fun summaryText(): String = String.format(
         Locale.US,
@@ -30,6 +31,7 @@ object ThresholdStore {
     private const val KEY_UBER_MILE = "uber_min_per_mile"
     private const val KEY_UBER_HOUR = "uber_min_per_hour"
     private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+    private const val KEY_AUTO_TAP_PIN = "auto_tap_pin_enabled"
 
     fun load(context: Context): OfferThresholds {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -44,6 +46,7 @@ object ThresholdStore {
         val uberHour = prefs.getString(KEY_UBER_HOUR, null)?.toDoubleOrNull()
             ?: OfferEvaluator.UBER_MIN_DOLLARS_PER_HOUR
         val geminiKey = prefs.getString(KEY_GEMINI_API_KEY, "") ?: ""
+        val autoTapPin = prefs.getBoolean(KEY_AUTO_TAP_PIN, false)
 
         return OfferThresholds(
             doorDashMinPerMile = ddMile,
@@ -51,7 +54,8 @@ object ThresholdStore {
             doorDashMinOfferPayout = ddMinPayout,
             uberMinPerMile = uberMile,
             uberMinPerHour = uberHour,
-            geminiApiKey = geminiKey
+            geminiApiKey = geminiKey,
+            autoTapPinEnabled = autoTapPin
         )
     }
 
@@ -64,12 +68,16 @@ object ThresholdStore {
             .putString(KEY_UBER_MILE, thresholds.uberMinPerMile.toString())
             .putString(KEY_UBER_HOUR, thresholds.uberMinPerHour.toString())
             .putString(KEY_GEMINI_API_KEY, thresholds.geminiApiKey.trim())
+            .putBoolean(KEY_AUTO_TAP_PIN, thresholds.autoTapPinEnabled)
             .apply()
     }
 
     fun reset(context: Context): OfferThresholds {
         val current = load(context)
-        val defaults = OfferThresholds(geminiApiKey = current.geminiApiKey)
+        val defaults = OfferThresholds(
+            geminiApiKey = current.geminiApiKey,
+            autoTapPinEnabled = current.autoTapPinEnabled
+        )
         save(context, defaults)
         return defaults
     }
