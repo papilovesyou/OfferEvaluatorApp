@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Offer Evaluator</string>
+    <string name="accessibility_service_description">Optionally auto-taps DoorDash delivery pins on the map to reveal the street address for Destination Intelligence. Never taps Accept or Decline.</string>
 </resources>
