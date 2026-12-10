@@ -7,11 +7,6 @@ import kotlin.math.roundToInt
 
 object MapPinDetector {
 
-    /**
-     * Scans the upper map area of a DoorDash offer screenshot for circular dark pins
-     * containing bright white center pixels (the DoorDash pin icon), excluding
-     * the floating overlay box and recognized text blocks.
-     */
     fun detectPins(
         bitmap: Bitmap,
         overlayBox: NormalizedBox?,
@@ -22,36 +17,34 @@ object MapPinDetector {
         val height = bitmap.height
         if (width < 200 || height < 400) return emptyList()
 
-        val startY = (height * 0.05f).roundToInt()
-        val endY = (height * 0.52f).roundToInt()
+        val startY = (height * 0.06f).roundToInt()
+        val endY = (height * 0.48f).roundToInt()
         val regionHeight = endY - startY
         if (regionHeight <= 40) return emptyList()
 
         val pixels = IntArray(width * regionHeight)
         bitmap.getPixels(pixels, 0, width, 0, startY, width, regionHeight)
 
-        // Pin size scales with bitmap width (~36px on a 1200px bitmap)
         val radius = (width * 0.016f).roundToInt().coerceIn(10, 26)
         val outerOffset = (radius * 1.35f).roundToInt()
         val step = 3
 
         val rawHits = mutableListOf<PinCandidate>()
 
-        for (y in outerOffset until (regionHeight - outerOffset) step step) {
+        for (y in outerOffset until (regionHeight - outerOffset * 2) step step) {
             for (x in outerOffset until (width - outerOffset) step step) {
                 val normX = x.toFloat() / width
                 val normY = (startY + y).toFloat() / height
 
-                // Ignore edges, overlay banner, and floating badges containing text
-                if (normX < 0.05f || normX > 0.95f) continue
+                if (normX < 0.08f || normX > 0.90f) continue
+                // Never detect inside top-right Decline button area
+                if (normX > 0.68f && normY < 0.14f) continue
                 if (overlayBox != null && overlayBox.contains(normX, normY)) continue
                 if (excludedTextBoxes.any { it.contains(normX, normY) }) continue
 
                 val centerPixel = pixels[y * width + x]
-                // DoorDash delivery pin has a bright white center glyph inside a dark circle
                 if (!isBrightWhite(centerPixel)) continue
 
-                // Check 4 cardinal points on the dark circular badge ring
                 val ringDarkCount = listOf(
                     pixels[(y - radius / 2) * width + x],
                     pixels[(y + radius / 2) * width + x],
@@ -64,7 +57,6 @@ object MapPinDetector {
 
                 if (ringDarkCount < 5) continue
 
-                // Check that outside the dark circle is lighter map terrain
                 val outerLightCount = listOf(
                     pixels[(y - outerOffset) * width + x],
                     pixels[(y + outerOffset) * width + x],
@@ -72,15 +64,19 @@ object MapPinDetector {
                     pixels[y * width + (x + outerOffset)]
                 ).count { isMapBackground(it) }
 
-                if (outerLightCount >= 3) {
-                    rawHits += PinCandidate(normX, normY, ringDarkCount + outerLightCount)
-                }
+                if (outerLightCount < 3) continue
+
+                // Bonus score if DoorDash's small white-center/dark-ring "o" dropoff dot sits right below the pin
+                val dotY = (y + (radius * 1.65f).roundToInt()).coerceAtMost(regionHeight - 2)
+                val dotCenter = pixels[dotY * width + x]
+                val dotBonus = if (isBrightWhite(dotCenter)) 8 else 0
+
+                rawHits += PinCandidate(normX, normY, ringDarkCount + outerLightCount + dotBonus)
             }
         }
 
         if (rawHits.isEmpty()) return emptyList()
 
-        // Cluster nearby hits into distinct pins (merge hits within 4.5% of screen width)
         val clustered = mutableListOf<PinCandidate>()
         for (hit in rawHits.sortedByDescending { it.score }) {
             val isDuplicate = clustered.any { existing ->
@@ -92,7 +88,7 @@ object MapPinDetector {
             }
         }
 
-        return clustered.sortedBy { it.normY }
+        return clustered
     }
 
     private fun isBrightWhite(pixel: Int): Boolean {
