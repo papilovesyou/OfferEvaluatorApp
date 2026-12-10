@@ -65,7 +65,7 @@ object MapOcrExtractor {
                 if (text.length < 3) continue
                 if (overlayBox != null && overlayBox.contains(normBox.centerX, normBox.centerY)) continue
 
-                if (normBox.centerY in 0.045f..0.52f) {
+                (normBox.centerY in 0.045f..0.53f) {
                     excludedBoxes += normBox
                     if (UI_NOISE_REGEX.matches(text)) continue
                     val letterCount = text.count { it.isLetter() }
