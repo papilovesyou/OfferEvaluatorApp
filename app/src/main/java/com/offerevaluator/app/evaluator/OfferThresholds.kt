@@ -9,17 +9,21 @@ data class OfferThresholds(
     val doorDashMinOfferPayout: Double = OfferEvaluator.DOORDASH_MIN_OFFER_PAYOUT,
     val uberMinPerMile: Double = OfferEvaluator.UBER_MIN_DOLLARS_PER_MILE,
     val uberMinPerHour: Double = OfferEvaluator.UBER_MIN_DOLLARS_PER_HOUR,
+    val lyftMinPerMile: Double = OfferEvaluator.LYFT_MIN_DOLLARS_PER_MILE,
+    val lyftMinPerHour: Double = OfferEvaluator.LYFT_MIN_DOLLARS_PER_HOUR,
     val geminiApiKey: String = "",
     val autoTapPinEnabled: Boolean = false
 ) {
     fun summaryText(): String = String.format(
         Locale.US,
-        "DoorDash: ≥ $%.2f/order • ≥ $%.2f/mi, $%.2f/hr\nUber Black: ≥ $%.2f/mi, $%.2f/hr",
+        "DD: ≥$%.2f • ≥$%.2f/mi • $%.2f/hr\nUber: ≥$%.2f/mi • $%.2f/hr | Lyft: ≥$%.2f/mi • $%.2f/hr",
         doorDashMinOfferPayout,
         doorDashMinPerMile,
         doorDashMinPerHour,
         uberMinPerMile,
-        uberMinPerHour
+        uberMinPerHour,
+        lyftMinPerMile,
+        lyftMinPerHour
     )
 }
 
@@ -30,6 +34,8 @@ object ThresholdStore {
     private const val KEY_DD_MIN_PAYOUT = "dd_min_offer_payout"
     private const val KEY_UBER_MILE = "uber_min_per_mile"
     private const val KEY_UBER_HOUR = "uber_min_per_hour"
+    private const val KEY_LYFT_MILE = "lyft_min_per_mile"
+    private const val KEY_LYFT_HOUR = "lyft_min_per_hour"
     private const val KEY_GEMINI_API_KEY = "gemini_api_key"
     private const val KEY_AUTO_TAP_PIN = "auto_tap_pin_enabled"
 
@@ -45,6 +51,10 @@ object ThresholdStore {
             ?: OfferEvaluator.UBER_MIN_DOLLARS_PER_MILE
         val uberHour = prefs.getString(KEY_UBER_HOUR, null)?.toDoubleOrNull()
             ?: OfferEvaluator.UBER_MIN_DOLLARS_PER_HOUR
+        val lyftMile = prefs.getString(KEY_LYFT_MILE, null)?.toDoubleOrNull()
+            ?: OfferEvaluator.LYFT_MIN_DOLLARS_PER_MILE
+        val lyftHour = prefs.getString(KEY_LYFT_HOUR, null)?.toDoubleOrNull()
+            ?: OfferEvaluator.LYFT_MIN_DOLLARS_PER_HOUR
         val geminiKey = prefs.getString(KEY_GEMINI_API_KEY, "") ?: ""
         val autoTapPin = prefs.getBoolean(KEY_AUTO_TAP_PIN, false)
 
@@ -54,6 +64,8 @@ object ThresholdStore {
             doorDashMinOfferPayout = ddMinPayout,
             uberMinPerMile = uberMile,
             uberMinPerHour = uberHour,
+            lyftMinPerMile = lyftMile,
+            lyftMinPerHour = lyftHour,
             geminiApiKey = geminiKey,
             autoTapPinEnabled = autoTapPin
         )
@@ -67,6 +79,8 @@ object ThresholdStore {
             .putString(KEY_DD_MIN_PAYOUT, thresholds.doorDashMinOfferPayout.toString())
             .putString(KEY_UBER_MILE, thresholds.uberMinPerMile.toString())
             .putString(KEY_UBER_HOUR, thresholds.uberMinPerHour.toString())
+            .putString(KEY_LYFT_MILE, thresholds.lyftMinPerMile.toString())
+            .putString(KEY_LYFT_HOUR, thresholds.lyftMinPerHour.toString())
             .putString(KEY_GEMINI_API_KEY, thresholds.geminiApiKey.trim())
             .putBoolean(KEY_AUTO_TAP_PIN, thresholds.autoTapPinEnabled)
             .apply()
