@@ -1,9 +1,5 @@
 package com.offerevaluator.app
 
-
-import androidx.compose.material3.Switch
-import androidx.compose.ui.Alignment
-import com.offerevaluator.app.overlay.PinAutoTapAccessibilityService
 import android.Manifest
 import android.app.Activity
 import android.content.Context
@@ -36,12 +32,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +54,7 @@ import com.offerevaluator.app.evaluator.OfferThresholds
 import com.offerevaluator.app.evaluator.RideshareApp
 import com.offerevaluator.app.evaluator.ThresholdStore
 import com.offerevaluator.app.overlay.OfferOverlayService
+import com.offerevaluator.app.overlay.PinAutoTapAccessibilityService
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Locale
@@ -94,7 +93,7 @@ private fun OfferEvaluatorMainScreen() {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "DoorDash & Uber Black Offer Evaluator",
+                text = "DoorDash, Uber & Lyft Offer Evaluator",
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold
             )
@@ -172,9 +171,9 @@ private fun DoorDashSettingsScreen(
         mutableStateOf(savedThresholds.geminiApiKey)
     }
     var autoTapEnabled by remember(savedThresholds) {
-    mutableStateOf(savedThresholds.autoTapPinEnabled)
-}
-val isAccessibilityOn = PinAutoTapAccessibilityService.isEnabled(context)
+        mutableStateOf(savedThresholds.autoTapPinEnabled)
+    }
+    val isAccessibilityOn = PinAutoTapAccessibilityService.isEnabled(context)
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
     val previewPayout = parseCurrencyInput(minPayoutText) ?: savedThresholds.doorDashMinOfferPayout
@@ -281,50 +280,50 @@ val isAccessibilityOn = PinAutoTapAccessibilityService.isEnabled(context)
             )
 
             Row(
-             modifier = Modifier.fillMaxWidth(),
-             horizontalArrangement = Arrangement.SpaceBetween,
-             verticalAlignment = Alignment.CenterVertically
-         ) {
-             Column(modifier = Modifier.weight(1f)) {
-                 Text(
-                     text = "Auto-Tap Delivery Pin",
-                     style = MaterialTheme.typography.titleSmall,
-                     fontWeight = FontWeight.SemiBold
-                 )
-                 Text(
-                     text = if (isAccessibilityOn) {
-                         "Accessibility Service: Active ✓"
-                     } else {
-                         "Requires Accessibility permission"
-                     },
-                     style = MaterialTheme.typography.bodySmall
-                 )
-             }
-             Switch(
-                 checked = autoTapEnabled,
-                 onCheckedChange = { checked ->
-                     autoTapEnabled = checked
-                     val updated = savedThresholds.copy(autoTapPinEnabled = autoTapEnabled)
-                     ThresholdStore.save(context, updated)
-                     onThresholdsUpdated(updated)
-                 }
-             )
-         }
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto-Tap Delivery Pin",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (isAccessibilityOn) {
+                            "Accessibility Service: Active ✓"
+                        } else {
+                            "Requires Accessibility permission"
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Switch(
+                    checked = autoTapEnabled,
+                    onCheckedChange = { checked ->
+                        autoTapEnabled = checked
+                        val updated = savedThresholds.copy(autoTapPinEnabled = checked)
+                        ThresholdStore.save(context, updated)
+                        onThresholdsUpdated(updated)
+                    }
+                )
+            }
 
-         if (!isAccessibilityOn) {
-             OutlinedButton(
-                 onClick = {
-                     context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                 },
-                 modifier = Modifier.fillMaxWidth()
-             ) {
-                 Text("Enable Accessibility for Auto-Tap")
-             }
-             Text(
-                 text = "Samsung One UI tip: If Offer Evaluator is grayed out in Accessibility, open Settings → Apps → Offer Evaluator → ⋮ (top right) → Allow restricted settings.",
-                 style = MaterialTheme.typography.bodySmall
-             )
-         }
+            if (!isAccessibilityOn) {
+                OutlinedButton(
+                    onClick = {
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Enable Accessibility for Auto-Tap")
+                }
+                Text(
+                    text = "Samsung One UI tip: If Offer Evaluator is grayed out in Accessibility, open Settings → Apps → Offer Evaluator → ⋮ (top right) → Allow restricted settings.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -342,7 +341,8 @@ val isAccessibilityOn = PinAutoTapAccessibilityService.isEnabled(context)
                                 doorDashMinOfferPayout = minPay,
                                 doorDashMinPerMile = ddMi,
                                 doorDashMinPerHour = ddHr,
-                                geminiApiKey = geminiKeyText.trim()
+                                geminiApiKey = geminiKeyText.trim(),
+                                autoTapPinEnabled = autoTapEnabled
                             )
                             ThresholdStore.save(context, updated)
                             onThresholdsUpdated(updated)
@@ -411,7 +411,13 @@ private fun HomeDashboardScreen(
     var uberHourText by remember(savedThresholds) {
         mutableStateOf(formatDecimal(savedThresholds.uberMinPerHour))
     }
-    var uberStatusMsg by remember { mutableStateOf<String?>(null) }
+    var lyftMileText by remember(savedThresholds) {
+        mutableStateOf(formatDecimal(savedThresholds.lyftMinPerMile))
+    }
+    var lyftHourText by remember(savedThresholds) {
+        mutableStateOf(formatDecimal(savedThresholds.lyftMinPerHour))
+    }
+    var rideshareStatusMsg by remember { mutableStateOf<String?>(null) }
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasNotificationPermission by remember {
@@ -456,6 +462,7 @@ private fun HomeDashboardScreen(
         text = "Active Rules:\n" +
             "• DoorDash: ≥ $${formatDecimal(savedThresholds.doorDashMinOfferPayout)}/order (2× = $${formatDecimal(savedThresholds.doorDashMinOfferPayout * 2)}) • ≥ $${formatDecimal(savedThresholds.doorDashMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.doorDashMinPerHour)}/hr\n" +
             "• Uber Black: ≥ $${formatDecimal(savedThresholds.uberMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.uberMinPerHour)}/hr\n" +
+            "• Lyft Black SUV: ≥ $${formatDecimal(savedThresholds.lyftMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.lyftMinPerHour)}/hr\n" +
             "• Destination AI: $aiStatus",
         style = MaterialTheme.typography.bodyMedium
     )
@@ -559,6 +566,29 @@ private fun HomeDashboardScreen(
                 )
             }
 
+            Text("Lyft Black SUV Minimums", style = MaterialTheme.typography.labelLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = lyftMileText,
+                    onValueChange = { lyftMileText = it },
+                    label = { Text("Min $/Mile") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = lyftHourText,
+                    onValueChange = { lyftHourText = it },
+                    label = { Text("Min $/Hour") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -567,23 +597,31 @@ private fun HomeDashboardScreen(
                     onClick = {
                         val ubMi = parseCurrencyInput(uberMileText)
                         val ubHr = parseCurrencyInput(uberHourText)
-                        if (ubMi != null && ubHr != null && ubMi > 0.0 && ubHr > 0.0) {
+                        val lyMi = parseCurrencyInput(lyftMileText)
+                        val lyHr = parseCurrencyInput(lyftHourText)
+                        if (ubMi != null && ubHr != null && lyMi != null && lyHr != null &&
+                            ubMi > 0.0 && ubHr > 0.0 && lyMi > 0.0 && lyHr > 0.0
+                        ) {
                             val updated = savedThresholds.copy(
                                 uberMinPerMile = ubMi,
-                                uberMinPerHour = ubHr
+                                uberMinPerHour = ubHr,
+                                lyftMinPerMile = lyMi,
+                                lyftMinPerHour = lyHr
                             )
                             ThresholdStore.save(context, updated)
                             onThresholdsUpdated(updated)
                             uberMileText = formatDecimal(ubMi)
                             uberHourText = formatDecimal(ubHr)
-                            uberStatusMsg = "Uber Black thresholds saved ✓"
+                            lyftMileText = formatDecimal(lyMi)
+                            lyftHourText = formatDecimal(lyHr)
+                            rideshareStatusMsg = "Uber & Lyft thresholds saved ✓"
                         } else {
-                            uberStatusMsg = "Please enter valid numbers greater than 0."
+                            rideshareStatusMsg = "Please enter valid numbers greater than 0."
                         }
                     },
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Save Uber Black")
+                    Text("Save Uber & Lyft")
                 }
                 OutlinedButton(
                     onClick = {
@@ -591,14 +629,16 @@ private fun HomeDashboardScreen(
                         onThresholdsUpdated(defaults)
                         uberMileText = formatDecimal(defaults.uberMinPerMile)
                         uberHourText = formatDecimal(defaults.uberMinPerHour)
-                        uberStatusMsg = "All thresholds reset to defaults ✓"
+                        lyftMileText = formatDecimal(defaults.lyftMinPerMile)
+                        lyftHourText = formatDecimal(defaults.lyftMinPerHour)
+                        rideshareStatusMsg = "All thresholds reset to defaults ✓"
                     }
                 ) {
                     Text("Reset All")
                 }
             }
 
-            uberStatusMsg?.let { msg ->
+            rideshareStatusMsg?.let { msg ->
                 Text(
                     text = msg,
                     style = MaterialTheme.typography.bodySmall,
@@ -656,22 +696,49 @@ private fun HomeDashboardScreen(
                 }
             }
 
-            OutlinedButton(
-                onClick = {
-                    sampleResult = evaluator.evaluate(
-                        """
-                        Uber Black
-                        $42.00
-                        Pickup: 6 min (2.1 mi)
-                        Trip: 28 min (12.4 mi)
-                        Dropoff: Downtown Airport
-                        """.trimIndent(),
-                        savedThresholds
-                    )
-                },
-                modifier = Modifier.fillMaxWidth()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Test Uber Black ($42.00)")
+                OutlinedButton(
+                    onClick = {
+                        sampleResult = evaluator.evaluate(
+                            """
+                            Uber Black
+                            $42.00
+                            Pickup: 6 min (2.1 mi)
+                            Trip: 28 min (12.4 mi)
+                            Dropoff: Downtown Airport
+                            """.trimIndent(),
+                            savedThresholds
+                        )
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Uber ($42.00)")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        sampleResult = evaluator.evaluate(
+                            """
+                            You've got a match
+                            $86.11 Incl. $14.35 bonus
+                            $89.07/hr est. rate for this ride
+                            17 min • 7.2 mi
+                            Linda & Malcolm, Annandale
+                            41 min • 16.1 mi
+                            MGM National Harbor
+                            Black SUV
+                            Let's go
+                            """.trimIndent(),
+                            savedThresholds
+                        )
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Lyft ($86.11)")
+                }
             }
 
             sampleResult?.let { res ->
