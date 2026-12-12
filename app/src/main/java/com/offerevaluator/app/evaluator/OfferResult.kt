@@ -5,6 +5,7 @@ import java.util.Locale
 enum class RideshareApp(val displayName: String) {
     DOORDASH("DoorDash"),
     UBER("Uber Black"),
+    LYFT("Lyft Black SUV"),
     UNKNOWN("Unknown")
 }
 
