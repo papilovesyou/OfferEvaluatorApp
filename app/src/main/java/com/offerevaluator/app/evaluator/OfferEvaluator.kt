@@ -50,12 +50,12 @@ class OfferEvaluator {
             Regex("""multiple\s+drivers\s+can\s+request\s+match""", RegexOption.IGNORE_CASE),
             Regex("""get\s+paid\s+for\s+any\s+wait\s+time""", RegexOption.IGNORE_CASE),
             Regex("""\blet'?s\s+go\b""", RegexOption.IGNORE_CASE),
-            Regex("""incl\.?\s*\$\s*\d+(?:\.\d{1,2})?\s*bonus""", RegexOption.IGNORE_CASE),
+            Regex("""in[cl]{2}\.?\s*\$\s*\d+(?:\.\d{1,2})?\s*bonus""", RegexOption.IGNORE_CASE),
             Regex("""\bscheduled\s+ride\b""", RegexOption.IGNORE_CASE)
         )
 
         private val INLINE_BONUS_REGEX = Regex(
-            """incl\.?\s*\$\s*\d[\d,]*(?:\.\d{1,2})?\s*(?:bonus|surge|tip)?""",
+            """in[cl]{2}\.?\s*\$\s*\d[\d,]*(?:\.\d{1,2})?\s*(?:bonus|surge|tip)?""",
             RegexOption.IGNORE_CASE
         )
 
@@ -100,7 +100,7 @@ class OfferEvaluator {
         private val TIME_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:mins?\.?|minutes?)\b""", RegexOption.IGNORE_CASE)
 
         private val SUPPLEMENTAL_DOLLAR_CONTEXT = Regex(
-            """(\+\s*\$|peak\s*pay|bonus|promo|extra\s*pay|base\s*pay|/mi\b|/hr\b|per\s*mile|surge|incl\.?\s*\$)""",
+            """(\+\s*\$|peak\s*pay|bonus|promo|extra\s*pay|base\s*pay|/mi\b|/hr\b|per\s*mile|surge|in[cl]{2}\.?\s*\$)""",
             RegexOption.IGNORE_CASE
         )
 
@@ -164,9 +164,9 @@ class OfferEvaluator {
         val hasBlackSuv = Regex("""\bblack\s*suv\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val lyftSegmentLines = countUnparenthesizedTimeDistLines(text)
 
-        // Check Lyft-exclusive cues FIRST so a floating "Uber ->" shortcut bubble never hijacks Lyft
+        // Check Lyft BEFORE Uber so a floating "Uber ->" bubble or "Black SUV" badge never misroutes Lyft to Uber
         if (!hasDoorDashBrand && !hasUberExclusive && uberPairCount == 0) {
-            if (lyftCueCount >= 1 || (hasBlackSuv && lyftSegmentLines >= 2)) {
+            if (lyftCueCount >= 1 || hasBlackSuv || lyftSegmentLines >= 2) {
                 return RideshareApp.LYFT
             }
         }
@@ -185,7 +185,6 @@ class OfferEvaluator {
             (if (hasStops) 1 else 0) +
             (if (hasDeliverBy) 1 else 0)
 
-        // Strong DoorDash cues win even if a floating "Uber ->" bubble is visible
         if (doorDashSpecificScore >= 2 && !hasUberExclusive && uberPairCount == 0) {
             return RideshareApp.DOORDASH
         }
@@ -468,9 +467,7 @@ class OfferEvaluator {
         val payout = fareResult.first
         val fareLineIndex = fareResult.second
 
-        // Only inspect segments BELOW the total fare line so status-bar miles (e.g. "6:33 ^ 3.9 mi") are never read
-        val linesBelowFare = if (fareLineIndex in lines.indices) lines.drop(fareLineIndex + 1) else lines
-        val segments = extractLyftSegments(linesBelowFare)
+        val segments = extractLyftSegments(lines, fareLineIndex)
             ?: return unableToEvaluate(
                 app = RideshareApp.LYFT,
                 reason = "Incomplete Lyft pickup & dropoff segments.",
@@ -527,10 +524,6 @@ class OfferEvaluator {
         )
     }
 
-    /**
-     * Strips inline "Incl. $X.XX bonus" from the fare line so "$44.03 Incl. $7.34 bonus"
-     * cleanly extracts $44.03 while ignoring "$82.55/hr est. rate for this ride".
-     */
     private fun extractLyftTotalFareWithIndex(lines: List<String>): Pair<Double, Int>? {
         for (i in lines.indices) {
             val line = lines[i]
@@ -552,7 +545,8 @@ class OfferEvaluator {
         return fallback to 0
     }
 
-    private fun extractLyftSegments(lines: List<String>): Pair<Double, Double>? {
+    private fun extractLyftSegments(lines: List<String>, fareLineIndex: Int): Pair<Double, Double>? {
+        // Pass 1: Scan ALL lines for combined "(time, dist)" segments (status-bar lines never have "min")
         val combinedPairs = mutableListOf<Pair<Double, Double>>()
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
@@ -575,9 +569,15 @@ class OfferEvaluator {
             return totalMi to totalMin
         }
 
+        // Pass 2: Split-line fallback below the fare line (handles OCR splitting "7 min" and "2.7 mi")
+        val searchLines = if (fareLineIndex in lines.indices && lines.size - fareLineIndex >= 3) {
+            lines.drop(fareLineIndex + 1)
+        } else {
+            lines
+        }
         val allTimes = mutableListOf<Double>()
         val allDists = mutableListOf<Pair<Double, Boolean>>()
-        for (line in lines) {
+        for (line in searchLines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
             if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
             if (STATUS_BAR_CLOCK_PREFIX.containsMatchIn(line)) continue
