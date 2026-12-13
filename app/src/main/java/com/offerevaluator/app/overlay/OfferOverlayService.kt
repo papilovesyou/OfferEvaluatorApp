@@ -491,6 +491,13 @@ class OfferOverlayService : Service() {
                         destinationState = null
                         isBannerVisible = true
                     } else {
+                        if (evaluated.app == RideshareApp.LYFT &&
+                         isBannerVisible &&
+                         (System.currentTimeMillis() - lastLyftPeekTimeMs > 3000L)
+                     ) {
+                         startLyftUnobstructedPeek(thresholds)
+                         return@addOnSuccessListener
+                     }
                         consecutiveNoOfferScans++
                         if (consecutiveNoOfferScans >= 6 && currentResult != null) {
                             currentResult = null
