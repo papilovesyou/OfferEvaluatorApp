@@ -660,7 +660,44 @@ class OfferOverlayService : Service() {
             )
         }
     }
+private fun startLyftUnobstructedPeek(thresholds: OfferThresholds) {
+     lastLyftPeekTimeMs = System.currentTimeMillis()
+     isPeekInProgress = true
+     setOverlayPeekHidden(true)
 
+     handler.postDelayed({
+         if (isPeekInProgress && !isServiceDestroyed) {
+             setOverlayPeekHidden(false)
+             isPeekInProgress = false
+         }
+     }, 1000L)
+
+     handler.postDelayed({
+         if (isServiceDestroyed) return@postDelayed
+         val cleanBitmap = grabLatestBitmap()
+         if (cleanBitmap == null) {
+             setOverlayPeekHidden(false)
+             isPeekInProgress = false
+             return@postDelayed
+         }
+         maskStatusBarOnly(cleanBitmap)
+         textRecognizer.process(InputImage.fromBitmap(cleanBitmap, 0))
+             .addOnSuccessListener { cleanVisionText ->
+                 val fresh = offerEvaluator.evaluate(cleanVisionText.text, thresholds)
+                 if (fresh.status != EvaluationStatus.UNABLE_TO_EVALUATE) {
+                     deduplicator.shouldEmit(fresh)
+                     currentResult = fresh
+                     destinationState = null
+                     isBannerVisible = true
+                 }
+             }
+             .addOnCompleteListener {
+                 cleanBitmap.recycle()
+                 setOverlayPeekHidden(false)
+                 isPeekInProgress = false
+             }
+     }, 150L)
+ }
     private fun triggerDestinationIntelligence(
         evaluated: OfferResult,
         bitmap: Bitmap,
