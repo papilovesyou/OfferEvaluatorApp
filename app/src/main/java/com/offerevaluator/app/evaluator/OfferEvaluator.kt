@@ -164,7 +164,6 @@ class OfferEvaluator {
         val hasBlackSuv = Regex("""\bblack\s*suv\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val lyftSegmentLines = countUnparenthesizedTimeDistLines(text)
 
-        // Check Lyft BEFORE Uber so a floating "Uber ->" bubble or "Black SUV" badge never misroutes Lyft to Uber
         if (!hasDoorDashBrand && !hasUberExclusive && uberPairCount == 0) {
             if (lyftCueCount >= 1 || hasBlackSuv || lyftSegmentLines >= 2) {
                 return RideshareApp.LYFT
@@ -545,52 +544,43 @@ class OfferEvaluator {
         return fallback to 0
     }
 
+    /**
+     * Collects ALL time & distance values below the fare line (using findAll so merged lines
+     * like "0.9 mi O 10 min 3.7 mi" and split lines like "3 min -" / "0.9 mi" both work).
+     */
     private fun extractLyftSegments(lines: List<String>, fareLineIndex: Int): Pair<Double, Double>? {
-        // Pass 1: Scan ALL lines for combined "(time, dist)" segments (status-bar lines never have "min")
-        val combinedPairs = mutableListOf<Pair<Double, Double>>()
-        for (line in lines) {
-            if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
-            if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
-            if (STATUS_BAR_CLOCK_PREFIX.containsMatchIn(line)) continue
+        fun collectTimesAndDists(targetLines: List<String>): Pair<List<Double>, List<Pair<Double, Boolean>>> {
+            val times = mutableListOf<Double>()
+            val dists = mutableListOf<Pair<Double, Boolean>>()
+            for (line in targetLines) {
+                if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
+                if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
+                if (STATUS_BAR_CLOCK_PREFIX.containsMatchIn(line)) continue
 
-            val time = extractMinutesFromLine(line) ?: continue
-            val distMatch = DISTANCE_REGEX.find(line) ?: continue
-            val distToken = distMatch.groupValues[1]
-            val rawDist = distToken.toDoubleOrNull() ?: continue
-            val dist = fixDroppedDistanceDecimal(rawDist, distToken.contains("."), time)
-            if (time > 0.0 && dist > 0.0) {
-                combinedPairs += time to dist
+                times += extractAllMinutesFromLine(line)
+                DISTANCE_REGEX.findAll(line).forEach { m ->
+                    val token = m.groupValues[1]
+                    val d = token.toDoubleOrNull()
+                    if (d != null && d > 0.0) {
+                        dists += d to token.contains(".")
+                    }
+                }
             }
+            return times to dists
         }
 
-        if (combinedPairs.size >= 2) {
-            val totalMin = combinedPairs[0].first + combinedPairs[1].first
-            val totalMi = combinedPairs[0].second + combinedPairs[1].second
-            return totalMi to totalMin
-        }
-
-        // Pass 2: Split-line fallback below the fare line (handles OCR splitting "7 min" and "2.7 mi")
-        val searchLines = if (fareLineIndex in lines.indices && lines.size - fareLineIndex >= 3) {
+        val belowFare = if (fareLineIndex in lines.indices && fareLineIndex < lines.lastIndex) {
             lines.drop(fareLineIndex + 1)
         } else {
             lines
         }
-        val allTimes = mutableListOf<Double>()
-        val allDists = mutableListOf<Pair<Double, Boolean>>()
-        for (line in searchLines) {
-            if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
-            if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
-            if (STATUS_BAR_CLOCK_PREFIX.containsMatchIn(line)) continue
 
-            extractMinutesFromLine(line)?.let { t ->
-                if (t > 0.0) allTimes += t
-            }
-            DISTANCE_REGEX.find(line)?.let { m ->
-                val token = m.groupValues[1]
-                val d = token.toDoubleOrNull()
-                if (d != null && d > 0.0) {
-                    allDists += d to token.contains(".")
-                }
+        var (allTimes, allDists) = collectTimesAndDists(belowFare)
+        if (allTimes.size < 2 || allDists.size < 2) {
+            val fullScan = collectTimesAndDists(lines)
+            if (fullScan.first.size >= 2 && fullScan.second.size >= 2) {
+                allTimes = fullScan.first
+                allDists = fullScan.second
             }
         }
 
@@ -603,6 +593,22 @@ class OfferEvaluator {
         }
 
         return null
+    }
+
+    private fun extractAllMinutesFromLine(line: String): List<Double> {
+        val results = mutableListOf<Double>()
+        HOURS_MINUTES_REGEX.findAll(line).forEach { hrMatch ->
+            val hours = hrMatch.groupValues[1].toDoubleOrNull() ?: 0.0
+            val mins = hrMatch.groupValues[2].toDoubleOrNull() ?: 0.0
+            val total = (hours * 60.0) + mins
+            if (total > 0.0) results += total
+        }
+        val remaining = HOURS_MINUTES_REGEX.replace(line, " ")
+        TIME_REGEX.findAll(remaining).forEach { minMatch ->
+            val mins = minMatch.groupValues[1].toDoubleOrNull()
+            if (mins != null && mins > 0.0) results += mins
+        }
+        return results
     }
 
     private fun parseDollarToken(rawDigits: String): Double? {
