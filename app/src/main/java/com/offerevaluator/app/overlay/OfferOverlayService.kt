@@ -134,6 +134,7 @@ class OfferOverlayService : Service() {
     private var lastAutoTapTimeMs = 0L
     private var lastPeekedOfferSignature: String? = null
     private var isPeekInProgress = false
+    private var lastLyftPeekTimeMs = 0L
 
     private var currentResult by mutableStateOf<OfferResult?>(null)
     private var destinationState by mutableStateOf<DestinationIntelligenceState?>(null)
