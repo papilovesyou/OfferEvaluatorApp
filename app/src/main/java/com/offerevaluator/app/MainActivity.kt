@@ -462,7 +462,7 @@ private fun HomeDashboardScreen(
         text = "Active Rules:\n" +
             "• DoorDash: ≥ $${formatDecimal(savedThresholds.doorDashMinOfferPayout)}/order (2× = $${formatDecimal(savedThresholds.doorDashMinOfferPayout * 2)}) • ≥ $${formatDecimal(savedThresholds.doorDashMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.doorDashMinPerHour)}/hr\n" +
             "• Uber Black: ≥ $${formatDecimal(savedThresholds.uberMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.uberMinPerHour)}/hr\n" +
-            "• Lyft Black SUV: ≥ $${formatDecimal(savedThresholds.lyftMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.lyftMinPerHour)}/hr\n" +
+            "• Lyft SUV: ≥ $${formatDecimal(savedThresholds.lyftMinPerMile)}/mi • ≥ $${formatDecimal(savedThresholds.lyftMinPerHour)}/hr\n" +
             "• Destination AI: $aiStatus",
         style = MaterialTheme.typography.bodyMedium
     )
@@ -534,7 +534,7 @@ private fun HomeDashboardScreen(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("2. Thresholds", fontWeight = FontWeight.Bold)
+            Text("2. DoorDash & Uber Black", fontWeight = FontWeight.Bold)
 
             OutlinedButton(
                 onClick = onOpenDoorDashSettings,
@@ -566,7 +566,38 @@ private fun HomeDashboardScreen(
                 )
             }
 
-            Text("Lyft Black SUV Minimums", style = MaterialTheme.typography.labelLarge)
+            Button(
+                onClick = {
+                    val ubMi = parseCurrencyInput(uberMileText)
+                    val ubHr = parseCurrencyInput(uberHourText)
+                    if (ubMi != null && ubHr != null && ubMi > 0.0 && ubHr > 0.0) {
+                        val updated = savedThresholds.copy(
+                            uberMinPerMile = ubMi,
+                            uberMinPerHour = ubHr
+                        )
+                        ThresholdStore.save(context, updated)
+                        onThresholdsUpdated(updated)
+                        uberMileText = formatDecimal(ubMi)
+                        uberHourText = formatDecimal(ubHr)
+                        rideshareStatusMsg = "Uber Black thresholds saved ✓"
+                    } else {
+                        rideshareStatusMsg = "Please enter valid Uber numbers greater than 0."
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Save Uber Black")
+            }
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("3. Lyft SUV Settings", fontWeight = FontWeight.Bold)
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -595,33 +626,25 @@ private fun HomeDashboardScreen(
             ) {
                 Button(
                     onClick = {
-                        val ubMi = parseCurrencyInput(uberMileText)
-                        val ubHr = parseCurrencyInput(uberHourText)
                         val lyMi = parseCurrencyInput(lyftMileText)
                         val lyHr = parseCurrencyInput(lyftHourText)
-                        if (ubMi != null && ubHr != null && lyMi != null && lyHr != null &&
-                            ubMi > 0.0 && ubHr > 0.0 && lyMi > 0.0 && lyHr > 0.0
-                        ) {
+                        if (lyMi != null && lyHr != null && lyMi > 0.0 && lyHr > 0.0) {
                             val updated = savedThresholds.copy(
-                                uberMinPerMile = ubMi,
-                                uberMinPerHour = ubHr,
                                 lyftMinPerMile = lyMi,
                                 lyftMinPerHour = lyHr
                             )
                             ThresholdStore.save(context, updated)
                             onThresholdsUpdated(updated)
-                            uberMileText = formatDecimal(ubMi)
-                            uberHourText = formatDecimal(ubHr)
                             lyftMileText = formatDecimal(lyMi)
                             lyftHourText = formatDecimal(lyHr)
-                            rideshareStatusMsg = "Uber & Lyft thresholds saved ✓"
+                            rideshareStatusMsg = "Lyft SUV thresholds saved ✓"
                         } else {
-                            rideshareStatusMsg = "Please enter valid numbers greater than 0."
+                            rideshareStatusMsg = "Please enter valid Lyft SUV numbers greater than 0."
                         }
                     },
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Save Uber & Lyft")
+                    Text("Save Lyft SUV")
                 }
                 OutlinedButton(
                     onClick = {
@@ -653,7 +676,7 @@ private fun HomeDashboardScreen(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("3. Local OCR Evaluator Self-Test", fontWeight = FontWeight.Bold)
+            Text("4. Local OCR Evaluator Self-Test", fontWeight = FontWeight.Bold)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -722,22 +745,22 @@ private fun HomeDashboardScreen(
                     onClick = {
                         sampleResult = evaluator.evaluate(
                             """
-                            You've got a match
-                            $86.11 Incl. $14.35 bonus
-                            $89.07/hr est. rate for this ride
-                            17 min • 7.2 mi
-                            Linda & Malcolm, Annandale
-                            41 min • 16.1 mi
-                            MGM National Harbor
-                            Black SUV
-                            Let's go
+                            $44.03 Incl. $7.34 bonus
+                            $82.55/hr est. rate for this ride
+                            7 min • 2.7 mi
+                            S 14th St & S Greenbrier, Alexandria
+                            25 min • 8.3 mi
+                            9th St NW & I, DC
+                            Maurice
+                            Verified ★ 4.9 Black SUV
+                            Accept
                             """.trimIndent(),
                             savedThresholds
                         )
                     },
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Lyft ($86.11)")
+                    Text("Lyft ($44.03)")
                 }
             }
 
