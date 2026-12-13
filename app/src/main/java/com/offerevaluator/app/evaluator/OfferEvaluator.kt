@@ -61,7 +61,6 @@ class OfferEvaluator {
 
         private val UBER_SUMMARY_BULLET_REGEX = Regex("""[•·]""")
 
-        // Stacked DoorDash order detection patterns
         private val MULTIPLE_DROPOFFS_REGEX = Regex(
             """multiple\s*drop[\s-]*offs?\s*\(\s*(\d+)\s*stops?\s*\)""",
             RegexOption.IGNORE_CASE
@@ -101,7 +100,12 @@ class OfferEvaluator {
         )
 
         private val RATE_DOLLAR_CONTEXT = Regex(
-            """(/mi\b|/hr\b|per\s*mile|per\s*hour|est\.?\s*rate|this\s*dash)""",
+            """(/?mi\b|/?hr\b|per\s*mile|per\s*hour|est\.?\s*rate|for\s+this\s+ride|this\s*dash)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val NEXT_LINE_RATE_HINT = Regex(
+            """^(?:/?hr\b|/?mi\b|est\.?\s*rate|for\s+this\s+ride)""",
             RegexOption.IGNORE_CASE
         )
 
@@ -155,7 +159,6 @@ class OfferEvaluator {
         val hasBlackSuv = Regex("""\bblack\s*suv\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val lyftSegmentLines = countUnparenthesizedTimeDistLines(text)
 
-        // Strong Lyft detection before Uber so "Black SUV" on Lyft never gets misclassified as Uber Black
         if (!hasExplicitUberWord && !hasUberExclusive && !hasDoorDashBrand) {
             if (lyftCueCount >= 1 || (hasBlackSuv && lyftSegmentLines >= 2)) {
                 return RideshareApp.LYFT
@@ -441,8 +444,8 @@ class OfferEvaluator {
     }
 
     /**
-     * Evaluates Lyft Black SUV offers ("17 min • 7.2 mi" pickup + "41 min • 16.1 mi" trip),
-     * ignoring "Incl. $X.XX bonus" and "$XX.XX/hr est. rate for this ride".
+     * Evaluates Lyft Black SUV offers, requiring BOTH pickup and dropoff segments
+     * and picking only the total fare (never "$XX.XX/hr est. rate" or "Incl. $XX bonus").
      */
     private fun evaluateLyft(
         text: String,
@@ -450,17 +453,17 @@ class OfferEvaluator {
         thresholds: OfferThresholds
     ): OfferResult {
         val lines = nonEmptyLines(text)
-        val payout = extractMainPayout(lines, allowOcrFallback = false)
+        val payout = extractLyftTotalFare(lines)
             ?: return unableToEvaluate(
                 RideshareApp.LYFT,
-                "Missing Lyft offer payout.",
+                "Missing Lyft total fare.",
                 ocrPreview = preview
             )
 
         val segments = extractLyftSegments(lines)
             ?: return unableToEvaluate(
                 app = RideshareApp.LYFT,
-                reason = "Incomplete Lyft pickup/trip time or distance.",
+                reason = "Incomplete Lyft pickup & dropoff segments.",
                 payout = payout,
                 ocrPreview = preview
             )
@@ -515,7 +518,31 @@ class OfferEvaluator {
     }
 
     /**
-     * Returns Pair(totalMiles, totalMinutes) from Lyft's pickup + trip lines.
+     * Picks the top total fare on Lyft, strictly ignoring "$XX.XX/hr est. rate" (even if
+     * "/hr" is split onto the next line) and "Incl. $XX.XX bonus".
+     */
+    private fun extractLyftTotalFare(lines: List<String>): Double? {
+        for (i in lines.indices) {
+            val line = lines[i]
+            val nextLine = lines.getOrNull(i + 1) ?: ""
+            if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
+            if (NEXT_LINE_RATE_HINT.containsMatchIn(nextLine)) continue
+            if (SUPPLEMENTAL_DOLLAR_CONTEXT.containsMatchIn(line)) continue
+
+            DOLLAR_REGEX.findAll(line).forEach { match ->
+                val value = parseDollarToken(match.groupValues[1])
+                if (value != null && value >= 2.0) {
+                    // Lyft's total fare is always the first primary dollar amount at the top of the card
+                    return value
+                }
+            }
+        }
+        return extractMainPayout(lines, allowOcrFallback = false)
+    }
+
+    /**
+     * Extracts BOTH Lyft pickup + dropoff (time + distance), whether kept together
+     * ("17 min • 7.2 mi") or split across adjacent lines by OCR. Never returns only 1 leg.
      */
     private fun extractLyftSegments(lines: List<String>): Pair<Double, Double>? {
         val combinedPairs = mutableListOf<Pair<Double, Double>>() // (minutes, miles)
@@ -540,23 +567,34 @@ class OfferEvaluator {
             return totalMi to totalMin
         }
 
-        if (combinedPairs.size == 1) {
-            return combinedPairs[0].second to combinedPairs[0].first
-        }
-
-        // Fallback if ML Kit split time and distance onto separate lines
-        val times = mutableListOf<Double>()
-        val dists = mutableListOf<Double>()
+        // Fallback if ML Kit split one or both "X min • Y mi" lines across separate lines
+        val allTimes = mutableListOf<Double>()
+        val allDists = mutableListOf<Pair<Double, Boolean>>()
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
             if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
             if (STATUS_BAR_CLOCK_PREFIX.containsMatchIn(line)) continue
-            extractMinutesFromLine(line)?.let { times += it }
-            DISTANCE_REGEX.find(line)?.groupValues?.get(1)?.toDoubleOrNull()?.let { dists += it }
+
+            extractMinutesFromLine(line)?.let { t ->
+                if (t > 0.0) allTimes += t
+            }
+            DISTANCE_REGEX.find(line)?.let { m ->
+                val token = m.groupValues[1]
+                val d = token.toDoubleOrNull()
+                if (d != null && d > 0.0) {
+                    allDists += d to token.contains(".")
+                }
+            }
         }
-        if (times.size >= 2 && dists.size >= 2) {
-            return (dists[0] + dists[1]) to (times[0] + times[1])
+
+        if (allTimes.size >= 2 && allDists.size >= 2) {
+            val t1 = allTimes[0]
+            val t2 = allTimes[1]
+            val d1 = fixDroppedDistanceDecimal(allDists[0].first, allDists[0].second, t1)
+            val d2 = fixDroppedDistanceDecimal(allDists[1].first, allDists[1].second, t2)
+            return (d1 + d2) to (t1 + t2)
         }
+
         return null
     }
 
@@ -573,8 +611,11 @@ class OfferEvaluator {
         val primary = mutableListOf<Double>()
         val fallback = mutableListOf<Double>()
 
-        for (line in lines) {
+        for (i in lines.indices) {
+            val line = lines[i]
+            val nextLine = lines.getOrNull(i + 1) ?: ""
             if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
+            if (NEXT_LINE_RATE_HINT.containsMatchIn(nextLine)) continue
             val isSupplementalLine = SUPPLEMENTAL_DOLLAR_CONTEXT.containsMatchIn(line)
             DOLLAR_REGEX.findAll(line).forEach { match ->
                 val value = parseDollarToken(match.groupValues[1])
