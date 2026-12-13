@@ -18,7 +18,7 @@ class OfferEvaluator {
         const val UBER_MIN_DOLLARS_PER_MILE = 2.50
         const val UBER_MIN_DOLLARS_PER_HOUR = 45.00
 
-        // Lyft Black SUV thresholds
+        // Lyft SUV thresholds
         const val LYFT_MIN_DOLLARS_PER_MILE = 2.50
         const val LYFT_MIN_DOLLARS_PER_HOUR = 45.00
 
@@ -52,6 +52,11 @@ class OfferEvaluator {
             Regex("""\blet'?s\s+go\b""", RegexOption.IGNORE_CASE),
             Regex("""incl\.?\s*\$\s*\d+(?:\.\d{1,2})?\s*bonus""", RegexOption.IGNORE_CASE),
             Regex("""\bscheduled\s+ride\b""", RegexOption.IGNORE_CASE)
+        )
+
+        private val INLINE_BONUS_REGEX = Regex(
+            """incl\.?\s*\$\s*\d[\d,]*(?:\.\d{1,2})?\s*(?:bonus|surge|tip)?""",
+            RegexOption.IGNORE_CASE
         )
 
         private val UBER_MIN_MI_PAIR_REGEX = Regex(
@@ -151,21 +156,20 @@ class OfferEvaluator {
 
     fun detectApplication(text: String): RideshareApp {
         val hasDoorDashBrand = containsWord(text, "DoorDash") || containsWord(text, "Dasher")
-        val hasExplicitUberWord = Regex("""\bUber\w*\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val hasUberExclusive = containsWord(text, "Exclusive") ||
             Regex("""\btrip\s+radar\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+        val uberPairCount = UBER_MIN_MI_PAIR_REGEX.findAll(text).count()
 
         val lyftCueCount = LYFT_STRONG_CUES.count { it.containsMatchIn(text) }
         val hasBlackSuv = Regex("""\bblack\s*suv\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val lyftSegmentLines = countUnparenthesizedTimeDistLines(text)
 
-        if (!hasExplicitUberWord && !hasUberExclusive && !hasDoorDashBrand) {
+        // Check Lyft-exclusive cues FIRST so a floating "Uber ->" shortcut bubble never hijacks Lyft
+        if (!hasDoorDashBrand && !hasUberExclusive && uberPairCount == 0) {
             if (lyftCueCount >= 1 || (hasBlackSuv && lyftSegmentLines >= 2)) {
                 return RideshareApp.LYFT
             }
         }
-
-        val hasUberBrand = UBER_BRAND_REGEX.containsMatchIn(text)
 
         val hasInclTips = Regex("""in[cl]{2}\.?\s*tips?""", RegexOption.IGNORE_CASE).containsMatchIn(text)
         val hasCustomerDropoff = Regex("""customer\s*drop[\s-]*off""", RegexOption.IGNORE_CASE).containsMatchIn(text)
@@ -181,7 +185,12 @@ class OfferEvaluator {
             (if (hasStops) 1 else 0) +
             (if (hasDeliverBy) 1 else 0)
 
-        val uberPairCount = UBER_MIN_MI_PAIR_REGEX.findAll(text).count()
+        // Strong DoorDash cues win even if a floating "Uber ->" bubble is visible
+        if (doorDashSpecificScore >= 2 && !hasUberExclusive && uberPairCount == 0) {
+            return RideshareApp.DOORDASH
+        }
+
+        val hasUberBrand = UBER_BRAND_REGEX.containsMatchIn(text)
         val hasAway = containsWord(text, "away")
         val hasTrip = containsWord(text, "Trip")
         val hasPickup = containsWord(text, "Pickup")
@@ -443,24 +452,25 @@ class OfferEvaluator {
         )
     }
 
-    /**
-     * Evaluates Lyft Black SUV offers, requiring BOTH pickup and dropoff segments
-     * and picking only the total fare (never "$XX.XX/hr est. rate" or "Incl. $XX bonus").
-     */
     private fun evaluateLyft(
         text: String,
         preview: String,
         thresholds: OfferThresholds
     ): OfferResult {
         val lines = nonEmptyLines(text)
-        val payout = extractLyftTotalFare(lines)
+        val fareResult = extractLyftTotalFareWithIndex(lines)
             ?: return unableToEvaluate(
                 RideshareApp.LYFT,
                 "Missing Lyft total fare.",
                 ocrPreview = preview
             )
 
-        val segments = extractLyftSegments(lines)
+        val payout = fareResult.first
+        val fareLineIndex = fareResult.second
+
+        // Only inspect segments BELOW the total fare line so status-bar miles (e.g. "6:33 ^ 3.9 mi") are never read
+        val linesBelowFare = if (fareLineIndex in lines.indices) lines.drop(fareLineIndex + 1) else lines
+        val segments = extractLyftSegments(linesBelowFare)
             ?: return unableToEvaluate(
                 app = RideshareApp.LYFT,
                 reason = "Incomplete Lyft pickup & dropoff segments.",
@@ -518,34 +528,32 @@ class OfferEvaluator {
     }
 
     /**
-     * Picks the top total fare on Lyft, strictly ignoring "$XX.XX/hr est. rate" (even if
-     * "/hr" is split onto the next line) and "Incl. $XX.XX bonus".
+     * Strips inline "Incl. $X.XX bonus" from the fare line so "$44.03 Incl. $7.34 bonus"
+     * cleanly extracts $44.03 while ignoring "$82.55/hr est. rate for this ride".
      */
-    private fun extractLyftTotalFare(lines: List<String>): Double? {
+    private fun extractLyftTotalFareWithIndex(lines: List<String>): Pair<Double, Int>? {
         for (i in lines.indices) {
             val line = lines[i]
             val nextLine = lines.getOrNull(i + 1) ?: ""
             if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
             if (NEXT_LINE_RATE_HINT.containsMatchIn(nextLine)) continue
-            if (SUPPLEMENTAL_DOLLAR_CONTEXT.containsMatchIn(line)) continue
 
-            DOLLAR_REGEX.findAll(line).forEach { match ->
+            val cleanedLine = INLINE_BONUS_REGEX.replace(line, "")
+            if (SUPPLEMENTAL_DOLLAR_CONTEXT.containsMatchIn(cleanedLine)) continue
+
+            DOLLAR_REGEX.find(cleanedLine)?.let { match ->
                 val value = parseDollarToken(match.groupValues[1])
                 if (value != null && value >= 2.0) {
-                    // Lyft's total fare is always the first primary dollar amount at the top of the card
-                    return value
+                    return value to i
                 }
             }
         }
-        return extractMainPayout(lines, allowOcrFallback = false)
+        val fallback = extractMainPayout(lines, allowOcrFallback = false) ?: return null
+        return fallback to 0
     }
 
-    /**
-     * Extracts BOTH Lyft pickup + dropoff (time + distance), whether kept together
-     * ("17 min • 7.2 mi") or split across adjacent lines by OCR. Never returns only 1 leg.
-     */
     private fun extractLyftSegments(lines: List<String>): Pair<Double, Double>? {
-        val combinedPairs = mutableListOf<Pair<Double, Double>>() // (minutes, miles)
+        val combinedPairs = mutableListOf<Pair<Double, Double>>()
         for (line in lines) {
             if (UNRELATED_METRIC_CONTEXT.containsMatchIn(line)) continue
             if (RATE_DOLLAR_CONTEXT.containsMatchIn(line)) continue
@@ -567,7 +575,6 @@ class OfferEvaluator {
             return totalMi to totalMin
         }
 
-        // Fallback if ML Kit split one or both "X min • Y mi" lines across separate lines
         val allTimes = mutableListOf<Double>()
         val allDists = mutableListOf<Pair<Double, Boolean>>()
         for (line in lines) {
