@@ -134,7 +134,6 @@ class OfferOverlayService : Service() {
     private var lastAutoTapTimeMs = 0L
     private var lastPeekedOfferSignature: String? = null
     private var isPeekInProgress = false
-    private var lastLyftPeekTimeMs = 0L
 
     private var currentResult by mutableStateOf<OfferResult?>(null)
     private var destinationState by mutableStateOf<DestinationIntelligenceState?>(null)
@@ -448,9 +447,6 @@ class OfferOverlayService : Service() {
                         consecutiveNoOfferScans = 0
                         val signature = evaluated.offerSignature
 
-                        // Tap-First Peek: For a brand-new DoorDash offer with Auto-Tap ON, briefly
-                        // hide the overlay so we can see, tap the human pin, and read the address pill
-                        // BEFORE showing the red/green overlay on top of the map.
                         val shouldTapFirst = evaluated.app == RideshareApp.DOORDASH &&
                             signature != null &&
                             signature != lastPeekedOfferSignature &&
@@ -491,13 +487,6 @@ class OfferOverlayService : Service() {
                         destinationState = null
                         isBannerVisible = true
                     } else {
-                        if (evaluated.app == RideshareApp.LYFT &&
-                         isBannerVisible &&
-                         (System.currentTimeMillis() - lastLyftPeekTimeMs > 3000L)
-                     ) {
-                         startLyftUnobstructedPeek(thresholds)
-                         return@addOnSuccessListener
-                     }
                         consecutiveNoOfferScans++
                         if (consecutiveNoOfferScans >= 6 && currentResult != null) {
                             currentResult = null
@@ -534,11 +523,6 @@ class OfferOverlayService : Service() {
         }
     }
 
-    /**
-     * Temporarily hides the overlay (~150ms + ~550ms tap window) so DoorDash's entire map
-     * is unobstructed: detects and taps the Human pin, captures the revealed address pill
-     * cleanly, then restores the overlay immediately with trip math + destination analysis.
-     */
     private fun startUnobstructedTapFirstPeek(
         initialOffer: OfferResult,
         thresholds: OfferThresholds
@@ -547,7 +531,6 @@ class OfferOverlayService : Service() {
         isPeekInProgress = true
         setOverlayPeekHidden(true)
 
-        // Fail-safe: guarantee overlay returns within 1.6s no matter what
         handler.postDelayed({
             if (isPeekInProgress && !isServiceDestroyed) {
                 setOverlayPeekHidden(false)
@@ -559,7 +542,6 @@ class OfferOverlayService : Service() {
             }
         }, 1600L)
 
-        // Step 1 (150ms): Capture clean unobstructed map frame and tap the Human pin
         handler.postDelayed({
             if (isServiceDestroyed) return@postDelayed
             val cleanBitmap = grabLatestBitmap()
@@ -603,7 +585,6 @@ class OfferOverlayService : Service() {
                         return@addOnSuccessListener
                     }
 
-                    // Step 2 (520ms after tap): Capture clean unobstructed frame WITH revealed address pill
                     handler.postDelayed({
                         if (isServiceDestroyed) return@postDelayed
                         val postTapBitmap = grabLatestBitmap()
@@ -660,44 +641,7 @@ class OfferOverlayService : Service() {
             )
         }
     }
-private fun startLyftUnobstructedPeek(thresholds: OfferThresholds) {
-     lastLyftPeekTimeMs = System.currentTimeMillis()
-     isPeekInProgress = true
-     setOverlayPeekHidden(true)
 
-     handler.postDelayed({
-         if (isPeekInProgress && !isServiceDestroyed) {
-             setOverlayPeekHidden(false)
-             isPeekInProgress = false
-         }
-     }, 1000L)
-
-     handler.postDelayed({
-         if (isServiceDestroyed) return@postDelayed
-         val cleanBitmap = grabLatestBitmap()
-         if (cleanBitmap == null) {
-             setOverlayPeekHidden(false)
-             isPeekInProgress = false
-             return@postDelayed
-         }
-         maskStatusBarOnly(cleanBitmap)
-         textRecognizer.process(InputImage.fromBitmap(cleanBitmap, 0))
-             .addOnSuccessListener { cleanVisionText ->
-                 val fresh = offerEvaluator.evaluate(cleanVisionText.text, thresholds)
-                 if (fresh.status != EvaluationStatus.UNABLE_TO_EVALUATE) {
-                     deduplicator.shouldEmit(fresh)
-                     currentResult = fresh
-                     destinationState = null
-                     isBannerVisible = true
-                 }
-             }
-             .addOnCompleteListener {
-                 cleanBitmap.recycle()
-                 setOverlayPeekHidden(false)
-                 isPeekInProgress = false
-             }
-     }, 150L)
- }
     private fun triggerDestinationIntelligence(
         evaluated: OfferResult,
         bitmap: Bitmap,
@@ -1070,7 +1014,9 @@ private fun OverlayBannerCard(
         !isProjectionActive -> "SCAN PAUSED"
         result?.status == EvaluationStatus.WORTH_IT -> "WORTH IT — ${result.app.displayName}$orderSuffix"
         result?.status == EvaluationStatus.NOT_WORTH_IT -> "NOT WORTH IT — ${result.app.displayName}$orderSuffix"
-        result?.status == EvaluationStatus.UNABLE_TO_EVALUATE -> "NO ACTIVE OFFER"
+        result?.status == EvaluationStatus.UNABLE_TO_EVALUATE -> {
+            if (result.app != RideshareApp.UNKNOWN) "UNABLE TO EVALUATE — ${result.app.displayName}" else "NO ACTIVE OFFER"
+        }
         else -> "WAITING FOR OFFER"
     }
 
@@ -1150,20 +1096,29 @@ private fun OverlayBannerCard(
             } else {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-        text = if (result?.status == EvaluationStatus.UNABLE_TO_EVALUATE) {
-    result.errorMessage ?: "No active DoorDash, Uber, or Lyft offer detected."
-} else {
-    "Switch to your driver app; offers are scanned automatically."
-},
+                    text = if (result?.status == EvaluationStatus.UNABLE_TO_EVALUATE) {
+                        result.errorMessage ?: "No active DoorDash, Uber, or Lyft offer detected."
+                    } else {
+                        "Switch to your driver app; offers are scanned automatically."
+                    },
                     color = Color(0xFFE0E0E0),
                     style = MaterialTheme.typography.bodySmall
                 )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = thresholds.summaryText(),
-                    color = Color(0xFFBDBDBD),
-                    style = MaterialTheme.typography.labelSmall
-                )
+                if (result?.status == EvaluationStatus.UNABLE_TO_EVALUATE && !result.ocrPreview.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "OCR saw: ${result.ocrPreview}",
+                        color = Color(0xFFBDBDBD),
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                } else {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = thresholds.summaryText(),
+                        color = Color(0xFFBDBDBD),
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
