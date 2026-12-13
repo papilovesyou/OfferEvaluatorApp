@@ -1150,11 +1150,11 @@ private fun OverlayBannerCard(
             } else {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = if (result?.status == EvaluationStatus.UNABLE_TO_EVALUATE) {
-                        "No active DoorDash or Uber Black offer detected."
-                    } else {
-                        "Switch to your driver app; offers are scanned automatically."
-                    },
+        text = if (result?.status == EvaluationStatus.UNABLE_TO_EVALUATE) {
+    result.errorMessage ?: "No active DoorDash, Uber, or Lyft offer detected."
+} else {
+    "Switch to your driver app; offers are scanned automatically."
+},
                     color = Color(0xFFE0E0E0),
                     style = MaterialTheme.typography.bodySmall
                 )
